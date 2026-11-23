@@ -5,6 +5,8 @@ import StreamQualityService from './stream-quality-service.js';
 import StreamRecordingService from './stream-recording-service.js';
 import StreamSchedulerService from './stream-scheduler-service.js';
 import MetricsAggregatorService from './metrics-aggregator-service.js';
+import AlertingService from './alerting-service.js';
+import { AlertSeverity, AlertCategory } from './alerting-types.js';
 
 class StreamServiceOrchestrator {
   #scraperService;
@@ -14,10 +16,12 @@ class StreamServiceOrchestrator {
   #recordingService;
   #schedulerService;
   #metricsAggregator;
+  #alertingService;
   #metrics;
   #eventHandlers;
   #healthMonitoringActive;
   #recordingStreamIds;
+  #initialized;
 
   constructor(options = {}) {
     this.#scraperService = options.scraperService ?? new StreamScraperService();
@@ -40,6 +44,13 @@ class StreamServiceOrchestrator {
       this.#healthMonitorService,
       this.#schedulerService
     );
+
+    const alertingConfig = options.alertingConfig ?? this.#getDefaultAlertingConfig();
+    this.#alertingService = new AlertingService(
+      this.#metricsAggregator,
+      this.#createDefaultAlertRules(),
+      alertingConfig.notificationChannels
+    );
     
     this.#metrics = {
       cacheHits: 0,
@@ -56,11 +67,142 @@ class StreamServiceOrchestrator {
     this.#eventHandlers = new Map();
     this.#healthMonitoringActive = false;
     this.#recordingStreamIds = new Set();
+    this.#initialized = false;
     
     this.#setupSchedulerEventForwarding();
     this.#setupHealthMonitorEventForwarding();
     this.#setupRecordingCoordination();
     this.#setupMetricsAggregatorEventForwarding();
+    this.#setupAlertingEventForwarding();
+  }
+
+  #getDefaultAlertingConfig() {
+    return {
+      notificationChannels: [
+        ...(process.env.ALERT_WEBHOOK_URL ? [{
+          id: 'default-webhook',
+          type: 'webhook',
+          config: { url: process.env.ALERT_WEBHOOK_URL },
+          enabled: true
+        }] : []),
+        ...(process.env.ALERT_SLACK_WEBHOOK_URL ? [{
+          id: 'slack-webhook',
+          type: 'slack',
+          config: { url: process.env.ALERT_SLACK_WEBHOOK_URL },
+          enabled: true
+        }] : []),
+        ...(process.env.ALERT_EMAIL_TO ? [{
+          id: 'email-notifications',
+          type: 'email',
+          config: { 
+            to: process.env.ALERT_EMAIL_TO.split(','),
+            from: process.env.ALERT_EMAIL_FROM || 'alerts@stream-service.local'
+          },
+          enabled: true
+        }] : [])
+      ],
+      evaluationInterval: parseInt(process.env.ALERT_EVALUATION_INTERVAL, 10) || 30000,
+      defaultCooldown: parseInt(process.env.ALERT_DEFAULT_COOLDOWN, 10) || 300000
+    };
+  }
+
+  #createDefaultAlertRules() {
+    return [
+      {
+        id: 'circuit-breaker-open',
+        name: 'Circuit Breaker Open',
+        description: 'Alert when any circuit breaker is in OPEN state',
+        category: AlertCategory.CIRCUIT_BREAKER,
+        severity: AlertSeverity.CRITICAL,
+        condition: (metrics) => {
+          const breakers = metrics.circuitBreakers || {};
+          return Object.values(breakers).some(b => b.state === 'OPEN');
+        },
+        cooldown: 60000,
+        enabled: true,
+        metadata: { runbook: 'https://runbooks.example.com/circuit-breaker-open' }
+      },
+      {
+        id: 'cache-hit-rate-low',
+        name: 'Cache Hit Rate Below Threshold',
+        description: 'Alert when cache hit rate drops below 50%',
+        category: AlertCategory.CACHE,
+        severity: AlertSeverity.WARNING,
+        condition: (metrics) => {
+          const cache = metrics.cache || {};
+          const hitRate = cache.hitRate ?? 1;
+          return hitRate < 0.5;
+        },
+        cooldown: 300000,
+        enabled: true,
+        metadata: { runbook: 'https://runbooks.example.com/cache-hit-rate-low' }
+      },
+      {
+        id: 'scheduler-backlog-high',
+        name: 'Scheduler Backlog High',
+        description: 'Alert when scheduler has more than 10 pending tasks',
+        category: AlertCategory.SCHEDULER,
+        severity: AlertSeverity.WARNING,
+        condition: (metrics) => {
+          const scheduler = metrics.scheduler || {};
+          return (scheduler.pendingTasks ?? 0) > 10;
+        },
+        cooldown: 180000,
+        enabled: true,
+        metadata: { runbook: 'https://runbooks.example.com/scheduler-backlog-high' }
+      },
+      {
+        id: 'health-check-failures',
+        name: 'Health Check Failures',
+        description: 'Alert when health check error rate exceeds threshold',
+        category: AlertCategory.HEALTH_CHECK,
+        severity: AlertSeverity.CRITICAL,
+        condition: (metrics) => {
+          const health = metrics.healthChecks || {};
+          const total = (health.healthy ?? 0) + (health.unhealthy ?? 0) + (health.errors ?? 0);
+          if (total === 0) return false;
+          const errorRate = (health.errors ?? 0) / total;
+          return errorRate > 0.2;
+        },
+        cooldown: 120000,
+        enabled: true,
+        metadata: { runbook: 'https://runbooks.example.com/health-check-failures' }
+      },
+      {
+        id: 'recording-failure-rate',
+        name: 'Recording Failure Rate High',
+        description: 'Alert when recording failure rate exceeds 20%',
+        category: AlertCategory.RECORDING,
+        severity: AlertSeverity.WARNING,
+        condition: (metrics) => {
+          const recording = metrics.recording || {};
+          const total = (recording.success ?? 0) + (recording.failed ?? 0);
+          if (total === 0) return false;
+          const failureRate = (recording.failed ?? 0) / total;
+          return failureRate > 0.2;
+        },
+        cooldown: 300000,
+        enabled: true,
+        metadata: { runbook: 'https://runbooks.example.com/recording-failure-rate' }
+      },
+      {
+        id: 'scraper-failure-rate',
+        name: 'Scraper Failure Rate High',
+        description: 'Alert when scraper failure rate exceeds 30%',
+        category: AlertCategory.SCRAPER,
+        severity: AlertSeverity.WARNING,
+        condition: (metrics) => {
+          const scraper = metrics.scraper || {};
+          const total = (scraper.success ?? 0) + (scraper.failure ?? 0);
+          if (total === 0) return false;
+          const failureRate = (scraper.failure ?? 0) / total;
+          return failureRate > 0.3;
+        },
+        cooldown: 180000,
+        enabled: true,
+        metadata: { runbook: 'https://runbooks.example.com/scraper-failure-rate' }
+      }
+    ];
   }
 
   #setupSchedulerEventForwarding() {
@@ -109,13 +251,12 @@ class StreamServiceOrchestrator {
   #setupRecordingCoordination() {
     this.#recordingService.on('recording:started', (recording) => {
       this.#recordingStreamIds.add(recording.streamId);
-      this.#healthMonitorService.pauseHealthChecks(recording.streamId);
+      this.#metrics.recordingRequests++;
       this.#emit('orchestrator:recording:started', recording);
     });
 
     this.#recordingService.on('recording:completed', (recording) => {
       this.#recordingStreamIds.delete(recording.streamId);
-      this.#healthMonitorService.resumeHealthChecks(recording.streamId);
       this.#emit('orchestrator:recording:completed', recording);
     });
 
@@ -123,23 +264,62 @@ class StreamServiceOrchestrator {
       this.#emit('orchestrator:recording:failed', error);
     });
 
-    this.#recordingService.on('recording:progress', (progress) => {
-      this.#emit('orchestrator:recording:progress', progress);
+    this.#recordingService.on('recording:stopped', (recording) => {
+      this.#recordingStreamIds.delete(recording.streamId);
+      this.#emit('orchestrator:recording:stopped', recording);
     });
   }
 
   #setupMetricsAggregatorEventForwarding() {
-    this.#metricsAggregator.on('metricsCollected', (snapshot) => {
-      this.#emit('orchestrator:metricsCollected', snapshot);
+    this.#metricsAggregator.on('metrics:aggregated', (metrics) => {
+      this.#emit('orchestrator:metrics:aggregated', metrics);
     });
 
-    this.#metricsAggregator.on('collectionError', (error) => {
-      this.#emit('orchestrator:metricsCollectionError', error);
+    this.#metricsAggregator.on('metrics:error', (error) => {
+      this.#emit('orchestrator:metrics:error', error);
+    });
+  }
+
+  #setupAlertingEventForwarding() {
+    this.#alertingService.on('alert:fired', (alert) => {
+      this.#emit('orchestrator:alert:fired', alert);
+    });
+
+    this.#alertingService.on('alert:resolved', (alert) => {
+      this.#emit('orchestrator:alert:resolved', alert);
+    });
+
+    this.#alertingService.on('alert:acknowledged', (alert) => {
+      this.#emit('orchestrator:alert:acknowledged', alert);
+    });
+
+    this.#alertingService.on('notification:sent', (notification) => {
+      this.#emit('orchestrator:notification:sent', notification);
+    });
+
+    this.#alertingService.on('notification:failed', (error) => {
+      this.#emit('orchestrator:notification:failed', error);
+    });
+
+    this.#alertingService.on('rule:added', (rule) => {
+      this.#emit('orchestrator:alert:rule:added', rule);
+    });
+
+    this.#alertingService.on('rule:removed', (ruleId) => {
+      this.#emit('orchestrator:alert:rule:removed', ruleId);
+    });
+
+    this.#alertingService.on('channel:added', (channel) => {
+      this.#emit('orchestrator:alert:channel:added', channel);
+    });
+
+    this.#alertingService.on('channel:removed', (channelId) => {
+      this.#emit('orchestrator:alert:channel:removed', channelId);
     });
   }
 
   #emit(event, data) {
-    const handlers = this.#eventHandlers.get(event) ?? [];
+    const handlers = this.#eventHandlers.get(event) || [];
     for (const handler of handlers) {
       try {
         handler(data);
@@ -154,165 +334,123 @@ class StreamServiceOrchestrator {
       this.#eventHandlers.set(event, []);
     }
     this.#eventHandlers.get(event).push(handler);
+    return () => this.off(event, handler);
   }
 
   off(event, handler) {
-    const handlers = this.#eventHandlers.get(event);
-    if (handlers) {
-      const index = handlers.indexOf(handler);
-      if (index !== -1) {
-        handlers.splice(index, 1);
-      }
+    const handlers = this.#eventHandlers.get(event) || [];
+    const index = handlers.indexOf(handler);
+    if (index !== -1) {
+      handlers.splice(index, 1);
     }
   }
 
   async initialize() {
+    if (this.#initialized) {
+      return;
+    }
+
     await this.#healthMonitorService.initialize();
-    await this.#schedulerService.initialize();
-    this.#metricsAggregator.startCollection(30000);
+    await this.#metricsAggregator.start();
+    await this.#alertingService.start();
+    await this.#schedulerService.start();
+    
     this.#healthMonitoringActive = true;
+    this.#initialized = true;
+    
+    this.#emit('orchestrator:initialized', { timestamp: new Date().toISOString() });
   }
 
   async shutdown() {
-    this.#metricsAggregator.stopCollection();
-    await this.#schedulerService.shutdown();
-    await this.#healthMonitorService.shutdown();
-    await this.#recordingService.stopAllRecordings();
+    if (!this.#initialized) {
+      return;
+    }
+
     this.#healthMonitoringActive = false;
-    this.#eventHandlers.clear();
+    
+    await this.#alertingService.stop();
+    await this.#metricsAggregator.stop();
+    await this.#schedulerService.stop();
+    await this.#healthMonitorService.shutdown();
+    
+    this.#initialized = false;
+    
+    this.#emit('orchestrator:shutdown', { timestamp: new Date().toISOString() });
   }
 
-  getHealthMetrics() {
-    const aggregatorSnapshot = this.#metricsAggregator.getMetricsSnapshot();
-    return {
-      orchestrator: { ...this.#metrics },
-      aggregated: aggregatorSnapshot,
-      timestamp: new Date().toISOString()
-    };
+  getScraperService() {
+    return this.#scraperService;
+  }
+
+  getHealthMonitorService() {
+    return this.#healthMonitorService;
+  }
+
+  getCacheService() {
+    return this.#cacheService;
+  }
+
+  getQualityService() {
+    return this.#qualityService;
+  }
+
+  getRecordingService() {
+    return this.#recordingService;
+  }
+
+  getSchedulerService() {
+    return this.#schedulerService;
   }
 
   getMetricsAggregator() {
     return this.#metricsAggregator;
   }
 
-  // Scraper service delegation
-  async scrapeStream(url, options = {}) {
-    this.#metrics.totalRequests++;
-    try {
-      const result = await this.#scraperService.scrape(url, options);
-      this.#metrics.scrapes.success++;
-      return result;
-    } catch (error) {
-      this.#metrics.scrapes.failure++;
-      throw error;
-    }
+  getAlertingService() {
+    return this.#alertingService;
   }
 
-  // Cache service delegation
-  async getCached(key) {
-    const result = await this.#cacheService.get(key);
-    if (result !== undefined) {
-      this.#metrics.cacheHits++;
-    } else {
-      this.#metrics.cacheMisses++;
-    }
-    return result;
+  addAlertRule(rule) {
+    return this.#alertingService.addRule(rule);
   }
 
-  async setCache(key, value, ttl) {
-    return this.#cacheService.set(key, value, ttl);
+  removeAlertRule(ruleId) {
+    return this.#alertingService.removeRule(ruleId);
   }
 
-  async invalidateCache(pattern) {
-    return this.#cacheService.invalidate(pattern);
+  addNotificationChannel(channel) {
+    return this.#alertingService.addNotificationChannel(channel);
   }
 
-  getCacheStats() {
-    return this.#cacheService.getStats();
+  removeNotificationChannel(channelId) {
+    return this.#alertingService.removeNotificationChannel(channelId);
   }
 
-  // Health monitor delegation
-  async checkStreamHealth(streamId) {
-    return this.#healthMonitorService.checkHealth(streamId);
+  getMetrics() {
+    return {
+      ...this.#metrics,
+      alerting: this.#alertingService.getMetrics(),
+      timestamp: new Date().toISOString()
+    };
   }
 
-  async checkMultipleStreamHealth(streamIds) {
-    return this.#healthMonitorService.checkMultipleHealth(streamIds);
+  getHealthStatus() {
+    return {
+      initialized: this.#initialized,
+      healthMonitoringActive: this.#healthMonitoringActive,
+      activeRecordings: this.#recordingStreamIds.size,
+      scheduler: this.#schedulerService.getStatus(),
+      alerting: this.#alertingService.getStatus(),
+      timestamp: new Date().toISOString()
+    };
   }
 
-  getHealthMonitorMetrics() {
-    return this.#healthMonitorService.getMetrics();
+  async getAggregatedMetrics() {
+    return this.#metricsAggregator.getAggregatedMetrics();
   }
 
-  // Quality service delegation
-  async getStreamQuality(streamId, options = {}) {
-    this.#metrics.qualityRequests++;
-    return this.#qualityService.getQuality(streamId, options);
-  }
-
-  // Recording service delegation
-  async startRecording(streamId, options = {}) {
-    this.#metrics.recordingRequests++;
-    return this.#recordingService.startRecording(streamId, options);
-  }
-
-  async stopRecording(recordingId) {
-    return this.#recordingService.stopRecording(recordingId);
-  }
-
-  getRecordingStatus(recordingId) {
-    return this.#recordingService.getStatus(recordingId);
-  }
-
-  getActiveRecordings() {
-    return this.#recordingService.getActiveRecordings();
-  }
-
-  // Scheduler service delegation
-  addSchedule(schedule) {
-    return this.#schedulerService.addSchedule(schedule);
-  }
-
-  removeSchedule(scheduleId) {
-    return this.#schedulerService.removeSchedule(scheduleId);
-  }
-
-  getSchedule(scheduleId) {
-    return this.#schedulerService.getSchedule(scheduleId);
-  }
-
-  getAllSchedules() {
-    return this.#schedulerService.getAllSchedules();
-  }
-
-  getSchedulerStats() {
-    return this.#schedulerService.getStats();
-  }
-
-  // Circuit breaker access
-  getCircuitBreakerStates() {
-    const states = {};
-    for (const [key, breaker] of this.#schedulerService.circuitBreakers) {
-      states[key] = breaker.getState();
-    }
-    return states;
-  }
-
-  resetCircuitBreaker(key) {
-    const breaker = this.#schedulerService.circuitBreakers.get(key);
-    if (breaker) {
-      breaker.reset();
-      return true;
-    }
-    return false;
-  }
-
-  isHealthMonitoringActive() {
-    return this.#healthMonitoringActive;
-  }
-
-  getActiveRecordingStreamIds() {
-    return Array.from(this.#recordingStreamIds);
+  isHealthy() {
+    return this.#initialized && this.#healthMonitoringActive;
   }
 }
 
