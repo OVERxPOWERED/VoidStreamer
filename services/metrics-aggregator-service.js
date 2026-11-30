@@ -24,6 +24,21 @@ class MetricsAggregatorService extends EventEmitter {
     return snapshot;
   }
 
+  startPeriodicCollection(intervalMs = 30000) {
+    if (this.isCollecting) return;
+    this.isCollecting = true;
+    this.collectionInterval = setInterval(() => this.getMetricsSnapshot(), intervalMs);
+    this.collectionInterval.unref();
+  }
+
+  stopPeriodicCollection() {
+    if (this.collectionInterval) {
+      clearInterval(this.collectionInterval);
+      this.collectionInterval = null;
+    }
+    this.isCollecting = false;
+  }
+
   _collectCircuitBreakerMetrics() {
     const states = {};
     for (const [name, breaker] of this.circuitBreakers.entries()) {
@@ -113,57 +128,10 @@ class MetricsAggregatorService extends EventEmitter {
 
     return {
       available: true,
-      running: this.scheduler.isRunning || false,
       jobs: this.scheduler.jobs?.size || 0,
-      nextRun: this.scheduler.nextRun || null
+      running: this.scheduler.running || 0
     };
-  }
-
-  startCollection(intervalMs = 30000) {
-    if (this.isCollecting) {
-      return false;
-    }
-
-    this.isCollecting = true;
-    this.collectionInterval = setInterval(() => {
-      this.getMetricsSnapshot();
-    }, intervalMs);
-
-    this.collectionInterval.unref();
-    return true;
-  }
-
-  stopCollection() {
-    if (!this.isCollecting || !this.collectionInterval) {
-      return false;
-    }
-
-    clearInterval(this.collectionInterval);
-    this.collectionInterval = null;
-    this.isCollecting = false;
-    return true;
-  }
-
-  setCircuitBreakers(circuitBreakers) {
-    this.circuitBreakers = circuitBreakers || new Map();
-  }
-
-  setQueryCache(queryCache) {
-    this.queryCache = queryCache;
-  }
-
-  setHealthMonitor(healthMonitor) {
-    this.healthMonitor = healthMonitor;
-  }
-
-  setScheduler(scheduler) {
-    this.scheduler = scheduler;
   }
 }
 
-const defaultMetricsAggregator = new MetricsAggregatorService();
-
-module.exports = {
-  MetricsAggregatorService,
-  defaultMetricsAggregator
-};
+module.exports = MetricsAggregatorService;
