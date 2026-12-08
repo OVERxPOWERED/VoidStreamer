@@ -1,5 +1,6 @@
 const EventEmitter = require('events');
 const axios = require('axios');
+const EmailNotificationChannel = require('../src/services/email-notification-channel');
 
 class AlertingService extends EventEmitter {
   constructor(options = {}) {
@@ -17,6 +18,16 @@ class AlertingService extends EventEmitter {
     this.isRunning = false;
     
     this.acknowledgedAlerts = new Set();
+    
+    this.webhookChannel = null;
+    this.slackChannel = null;
+    this.emailChannel = null;
+    
+    this.channelMetrics = {
+      webhook: { sent: 0, failed: 0, lastError: null, lastSentAt: null },
+      slack: { sent: 0, failed: 0, lastError: null, lastSentAt: null },
+      email: { sent: 0, failed: 0, lastError: null, lastSentAt: null }
+    };
   }
 
   start() {
@@ -50,7 +61,114 @@ class AlertingService extends EventEmitter {
       this.evaluationTimer = null;
     }
     
+    if (this.emailChannel) {
+      this.emailChannel.removeAllListeners();
+    }
+    
     this.emit('stopped');
+  }
+
+  registerWebhookChannel(config) {
+    if (!config || !config.url) {
+      throw new Error('Webhook channel requires a valid URL configuration');
+    }
+    
+    this.webhookChannel = {
+      type: 'webhook',
+      config,
+      send: async (alert, template) => {
+        const payload = this.renderTemplate(template || config.template, alert);
+        await axios.post(config.url, payload, {
+          headers: config.headers || { 'Content-Type': 'application/json' },
+          timeout: config.timeout || 10000
+        });
+      }
+    };
+    
+    this.setupChannelListeners('webhook', this.webhookChannel);
+    this.emit('channelRegistered', { type: 'webhook', config });
+  }
+
+  registerSlackChannel(config) {
+    if (!config || !config.webhookUrl) {
+      throw new Error('Slack channel requires a valid webhookUrl configuration');
+    }
+    
+    this.slackChannel = {
+      type: 'slack',
+      config,
+      send: async (alert, template) => {
+        const payload = this.renderSlackTemplate(template || config.template, alert);
+        await axios.post(config.webhookUrl, payload, {
+          timeout: config.timeout || 10000
+        });
+      }
+    };
+    
+    this.setupChannelListeners('slack', this.slackChannel);
+    this.emit('channelRegistered', { type: 'slack', config });
+  }
+
+  registerEmailChannel(config) {
+    if (!config) {
+      throw new Error('Email channel requires a configuration object');
+    }
+    
+    const requiredFields = ['smtpHost', 'smtpPort', 'fromAddress', 'toAddresses'];
+    for (const field of requiredFields) {
+      if (!config[field]) {
+        throw new Error(`Email channel requires ${field} in configuration`);
+      }
+    }
+    
+    if (!Array.isArray(config.toAddresses) || config.toAddresses.length === 0) {
+      throw new Error('Email channel requires at least one recipient in toAddresses');
+    }
+    
+    this.emailChannel = new EmailNotificationChannel(config);
+    
+    this.setupChannelListeners('email', this.emailChannel);
+    
+    this.emailChannel.on('sent', (result) => {
+      this.channelMetrics.email.sent++;
+      this.channelMetrics.email.lastSentAt = Date.now();
+      this.emit('emailSent', { alertId: result.alertId, messageId: result.messageId });
+    });
+    
+    this.emailChannel.on('failed', (error) => {
+      this.channelMetrics.email.failed++;
+      this.channelMetrics.email.lastError = error.message;
+      this.emit('emailFailed', { alertId: error.alertId, error: error.message });
+    });
+    
+    this.emailChannel.on('rateLimited', (info) => {
+      this.emit('emailRateLimited', info);
+    });
+    
+    this.emit('channelRegistered', { type: 'email', config: this.sanitizeEmailConfig(config) });
+  }
+
+  sanitizeEmailConfig(config) {
+    const { smtpPass, apiKey, ...safeConfig } = config;
+    return {
+      ...safeConfig,
+      smtpPass: smtpPass ? '***' : undefined,
+      apiKey: apiKey ? '***' : undefined
+    };
+  }
+
+  setupChannelListeners(channelType, channel) {
+    if (channel.on) {
+      channel.on('sent', () => {
+        this.channelMetrics[channelType].sent++;
+        this.channelMetrics[channelType].lastSentAt = Date.now();
+      });
+      
+      channel.on('failed', (error) => {
+        this.channelMetrics[channelType].failed++;
+        this.channelMetrics[channelType].lastError = error?.message || 'Unknown error';
+      });
+    }
   }
 
   async evaluateRules() {
@@ -161,14 +279,13 @@ class AlertingService extends EventEmitter {
 
   async resolveAlert(rule) {
     const alertKey = rule.name;
-    const alert = this.activeAlerts.get(alertKey);
     
-    if (!alert) {
+    if (!this.activeAlerts.has(alertKey)) {
       return;
     }
     
-    const now = Date.now();
-    alert.resolvedAt = now;
+    const alert = this.activeAlerts.get(alertKey);
+    alert.resolvedAt = Date.now();
     alert.resolved = true;
     
     this.activeAlerts.delete(alertKey);
@@ -180,336 +297,185 @@ class AlertingService extends EventEmitter {
   }
 
   async sendNotifications(alert, eventType) {
-    const payload = this.buildNotificationPayload(alert, eventType);
+    const channels = this.getActiveChannels();
     
-    for (const channel of this.channels) {
-      if (!channel.enabled) {
-        continue;
-      }
-      
+    for (const channel of channels) {
       try {
-        await this.sendNotification(channel, payload);
+        const template = this.getChannelTemplate(channel.type, alert, eventType);
+        await channel.send(alert, template);
       } catch (err) {
-        this.emit('error', new Error(`Notification failed for channel ${channel.name}: ${err.message}`));
+        this.emit('notificationError', {
+          channel: channel.type,
+          alertId: alert.id,
+          error: err.message
+        });
       }
     }
   }
 
-  buildNotificationPayload(alert, eventType) {
-    return {
+  getActiveChannels() {
+    const channels = [];
+    
+    if (this.webhookChannel) {
+      channels.push(this.webhookChannel);
+    }
+    
+    if (this.slackChannel) {
+      channels.push(this.slackChannel);
+    }
+    
+    if (this.emailChannel) {
+      channels.push(this.emailChannel);
+    }
+    
+    return channels;
+  }
+
+  getChannelTemplate(channelType, alert, eventType) {
+    const baseTemplate = {
       alertId: alert.id,
       ruleName: alert.ruleName,
       severity: alert.severity,
       message: alert.message,
-      eventType,
       metricPath: alert.metricPath,
       metricValue: alert.metricValue,
       threshold: alert.threshold,
       condition: alert.condition,
       firedAt: new Date(alert.firedAt).toISOString(),
-      resolvedAt: alert.resolvedAt ? new Date(alert.resolvedAt).toISOString() : null,
-      fireCount: alert.fireCount,
-      acknowledged: alert.acknowledged,
-      timestamp: new Date().toISOString()
+      eventType
     };
-  }
-
-  async sendNotification(channel, payload) {
-    switch (channel.type) {
+    
+    switch (channelType) {
       case 'webhook':
-        return this.sendWebhookNotification(channel, payload);
-      case 'email':
-        return this.sendEmailNotification(channel, payload);
+        return {
+          ...baseTemplate,
+          snapshot: alert.snapshot,
+          fireCount: alert.fireCount
+        };
       case 'slack':
-        return this.sendSlackNotification(channel, payload);
+        return {
+          ...baseTemplate,
+          color: this.getSeverityColor(alert.severity),
+          fields: this.buildSlackFields(alert)
+        };
+      case 'email':
+        return {
+          ...baseTemplate,
+          subject: this.buildEmailSubject(alert, eventType),
+          htmlBody: this.buildEmailHtmlBody(alert, eventType),
+          textBody: this.buildEmailTextBody(alert, eventType)
+        };
       default:
-        throw new Error(`Unknown channel type: ${channel.type}`);
+        return baseTemplate;
     }
   }
 
-  async sendWebhookNotification(channel, payload) {
-    const config = channel.config || {};
-    const url = config.url;
-    const method = config.method || 'POST';
-    const headers = config.headers || { 'Content-Type': 'application/json' };
-    const timeout = config.timeout || 10000;
-    
-    if (!url) {
-      throw new Error('Webhook URL is required');
-    }
-    
-    await axios({
-      method,
-      url,
-      data: payload,
-      headers,
-      timeout,
-      validateStatus: (status) => status >= 200 && status < 300
-    });
-  }
-
-  async sendEmailNotification(channel, payload) {
-    const config = channel.config || {};
-    
-    const emailPayload = {
-      to: config.to,
-      from: config.from || 'alerting@system.local',
-      subject: config.subjectTemplate 
-        ? this.renderTemplate(config.subjectTemplate, payload)
-        : `[${payload.severity.toUpperCase()}] ${payload.ruleName} - ${payload.eventType}`,
-      html: config.htmlTemplate
-        ? this.renderTemplate(config.htmlTemplate, payload)
-        : this.generateDefaultEmailHtml(payload),
-      text: config.textTemplate
-        ? this.renderTemplate(config.textTemplate, payload)
-        : this.generateDefaultEmailText(payload)
-    };
-    
-    if (!emailPayload.to) {
-      throw new Error('Email recipient (to) is required');
-    }
-    
-    this.emit('emailQueued', emailPayload);
-    
-    return { queued: true, payload: emailPayload };
-  }
-
-  async sendSlackNotification(channel, payload) {
-    const config = channel.config || {};
-    const webhookUrl = config.webhookUrl;
-    
-    if (!webhookUrl) {
-      throw new Error('Slack webhook URL is required');
-    }
-    
-    const colorMap = {
+  getSeverityColor(severity) {
+    const colors = {
       critical: '#FF0000',
+      error: '#FF4444',
       warning: '#FFA500',
-      info: '#0000FF'
+      info: '#0099FF',
+      debug: '#808080'
     };
-    
-    const slackPayload = {
-      username: config.username || 'Alerting Bot',
-      icon_emoji: config.iconEmoji || ':warning:',
-      channel: config.channel,
-      attachments: [{
-        color: colorMap[payload.severity] || '#808080',
-        title: `${payload.ruleName} - ${payload.eventType.toUpperCase()}`,
-        text: payload.message,
-        fields: [
-          { title: 'Severity', value: payload.severity, short: true },
-          { title: 'Metric', value: payload.metricPath, short: true },
-          { title: 'Value', value: String(payload.metricValue), short: true },
-          { title: 'Threshold', value: String(payload.threshold), short: true },
-          { title: 'Condition', value: payload.condition, short: true },
-          { title: 'Fired At', value: payload.firedAt, short: true }
-        ],
-        footer: 'Stream Health Alerting',
-        ts: Math.floor(Date.now() / 1000)
-      }]
-    };
-    
-    await axios.post(webhookUrl, slackPayload, {
-      headers: { 'Content-Type': 'application/json' },
-      timeout: config.timeout || 10000
-    });
+    return colors[severity] || '#808080';
   }
 
-  renderTemplate(template, data) {
-    return template.replace(/\{\{(\w+)\}\}/g, (match, key) => {
-      return data[key] !== undefined ? String(data[key]) : match;
-    });
+  buildSlackFields(alert) {
+    return [
+      { title: 'Metric', value: alert.metricPath, short: true },
+      { title: 'Value', value: String(alert.metricValue), short: true },
+      { title: 'Threshold', value: String(alert.threshold), short: true },
+      { title: 'Condition', value: alert.condition, short: true },
+      { title: 'Severity', value: alert.severity.toUpperCase(), short: true },
+      { title: 'Fired At', value: new Date(alert.firedAt).toISOString(), short: true }
+    ];
   }
 
-  generateDefaultEmailHtml(payload) {
+  buildEmailSubject(alert, eventType) {
+    const prefix = eventType === 'fired' ? '🚨 ALERT' : '✅ RESOLVED';
+    return `[${alert.severity.toUpperCase()}] ${prefix}: ${alert.ruleName}`;
+  }
+
+  buildEmailHtmlBody(alert, eventType) {
+    const statusColor = eventType === 'fired' ? '#dc3545' : '#28a745';
+    const statusText = eventType === 'fired' ? 'FIRING' : 'RESOLVED';
+    
     return `
+      <!DOCTYPE html>
       <html>
-        <body>
-          <h2>Alert ${payload.eventType === 'fired' ? 'Triggered' : 'Resolved'}</h2>
-          <p><strong>Rule:</strong> ${payload.ruleName}</p>
-          <p><strong>Severity:</strong> ${payload.severity}</p>
-          <p><strong>Message:</strong> ${payload.message}</p>
-          <p><strong>Metric:</strong> ${payload.metricPath}</p>
-          <p><strong>Value:</strong> ${payload.metricValue}</p>
-          <p><strong>Threshold:</strong> ${payload.threshold} (${payload.condition})</p>
-          <p><strong>Time:</strong> ${new Date().toISOString()}</p>
-        </body>
+      <head>
+        <meta charset="utf-8">
+        <style>
+          body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; line-height: 1.6; color: #333; }
+          .container { max-width: 600px; margin: 0 auto; padding: 20px; }
+          .header { background: ${statusColor}; color: white; padding: 20px; border-radius: 8px 8px 0 0; }
+          .content { background: #f8f9fa; padding: 20px; border: 1px solid #dee2e6; }
+          .footer { background: #e9ecef; padding: 15px; border-radius: 0 0 8px 8px; font-size: 12px; color: #6c757d; }
+          .metric-row { display: flex; justify-content: space-between; padding: 10px 0; border-bottom: 1px solid #dee2e6; }
+          .metric-label { font-weight: 600; color: #495057; }
+          .metric-value { font-family: monospace; background: #fff; padding: 2px 8px; border-radius: 4px; }
+          .severity-badge { display: inline-block; padding: 4px 12px; border-radius: 20px; font-size: 12px; font-weight: 600; text-transform: uppercase; }
+        </style>
+      </head>
+      <body>
+        <div class="container">
+          <div class="header">
+            <h1 style="margin: 0;">${statusText}: ${alert.ruleName}</h1>
+            <span class="severity-badge" style="background: ${this.getSeverityColor(alert.severity)}; color: white;">${alert.severity}</span>
+          </div>
+          <div class="content">
+            <p><strong>Message:</strong> ${alert.message}</p>
+            <div class="metric-row">
+              <span class="metric-label">Metric Path</span>
+              <span class="metric-value">${alert.metricPath}</span>
+            </div>
+            <div class="metric-row">
+              <span class="metric-label">Current Value</span>
+              <span class="metric-value">${alert.metricValue}</span>
+            </div>
+            <div class="metric-row">
+              <span class="metric-label">Threshold</span>
+              <span class="metric-value">${alert.threshold}</span>
+            </div>
+            <div class="metric-row">
+              <span class="metric-label">Condition</span>
+              <span class="metric-value">${alert.condition}</span>
+            </div>
+            <div class="metric-row">
+              <span class="metric-label">Fired At</span>
+              <span class="metric-value">${new Date(alert.firedAt).toISOString()}</span>
+            </div>
+            ${alert.fireCount > 1 ? `
+            <div class="metric-row">
+              <span class="metric-label">Fire Count</span>
+              <span class="metric-value">${alert.fireCount}</span>
+            </div>
+            ` : ''}
+          </div>
+          <div class="footer">
+            Alert ID: ${alert.id} | Rule ID: ${alert.ruleId || 'N/A'}
+          </div>
+        </div>
+      </body>
       </html>
     `;
   }
 
-  generateDefaultEmailText(payload) {
+  buildEmailTextBody(alert, eventType) {
+    const statusText = eventType === 'fired' ? 'FIRING' : 'RESOLVED';
+    
     return `
-Alert ${payload.eventType === 'fired' ? 'Triggered' : 'Resolved'}
+${statusText}: ${alert.ruleName}
+Severity: ${alert.severity.toUpperCase()}
 
-Rule: ${payload.ruleName}
-Severity: ${payload.severity}
-Message: ${payload.message}
-Metric: ${payload.metricPath}
-Value: ${payload.metricValue}
-Threshold: ${payload.threshold} (${payload.condition})
-Time: ${new Date().toISOString()}
-    `.trim();
-  }
+Message: ${alert.message}
 
-  addToHistory(alert) {
-    this.alertHistory.unshift(alert);
-    
-    if (this.alertHistory.length > this.maxHistorySize) {
-      this.alertHistory = this.alertHistory.slice(0, this.maxHistorySize);
-    }
-  }
+Metric Path: ${alert.metricPath}
+Current Value: ${alert.metricValue}
+Threshold: ${alert.threshold}
+Condition: ${alert.condition}
+Fired At: ${new Date(alert.firedAt).toISOString()}
+${alert.fireCount > 1 ? `Fire Count: ${alert.fireCount}` : ''}
 
-  getActiveAlerts() {
-    return Array.from(this.activeAlerts.values()).map(alert => ({
-      ...alert,
-      duration: Date.now() - alert.firedAt
-    }));
-  }
-
-  getAlertHistory(limit = 100) {
-    return this.alertHistory.slice(0, limit);
-  }
-
-  acknowledgeAlert(ruleName, acknowledgedBy) {
-    const alert = this.activeAlerts.get(ruleName);
-    
-    if (!alert) {
-      return false;
-    }
-    
-    if (this.acknowledgedAlerts.has(alert.id)) {
-      return false;
-    }
-    
-    alert.acknowledged = true;
-    alert.acknowledgedBy = acknowledgedBy;
-    alert.acknowledgedAt = Date.now();
-    this.acknowledgedAlerts.add(alert.id);
-    
-    this.emit('alertAcknowledged', alert);
-    
-    return true;
-  }
-
-  getAcknowledgedAlerts() {
-    return Array.from(this.activeAlerts.values())
-      .filter(alert => alert.acknowledged)
-      .map(alert => ({
-        ...alert,
-        duration: Date.now() - alert.firedAt
-      }));
-  }
-
-  addRule(rule) {
-    if (!rule.id) {
-      rule.id = `rule-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-    }
-    
-    if (!rule.name) {
-      throw new Error('Rule name is required');
-    }
-    
-    if (!rule.metricPath) {
-      throw new Error('Rule metricPath is required');
-    }
-    
-    if (!rule.condition || !['gt', 'gte', 'lt', 'lte', 'eq', 'neq'].includes(rule.condition)) {
-      throw new Error('Valid rule condition is required (gt, gte, lt, lte, eq, neq)');
-    }
-    
-    if (rule.threshold === undefined) {
-      throw new Error('Rule threshold is required');
-    }
-    
-    this.rules.push(rule);
-    this.emit('ruleAdded', rule);
-    
-    return rule;
-  }
-
-  removeRule(ruleId) {
-    const index = this.rules.findIndex(r => r.id === ruleId);
-    
-    if (index === -1) {
-      return false;
-    }
-    
-    const rule = this.rules.splice(index, 1)[0];
-    this.emit('ruleRemoved', rule);
-    
-    return true;
-  }
-
-  addChannel(channel) {
-    if (!channel.id) {
-      channel.id = `channel-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-    }
-    
-    if (!channel.name) {
-      throw new Error('Channel name is required');
-    }
-    
-    if (!channel.type || !['webhook', 'email', 'slack'].includes(channel.type)) {
-      throw new Error('Valid channel type is required (webhook, email, slack)');
-    }
-    
-    channel.enabled = channel.enabled !== false;
-    this.channels.push(channel);
-    this.emit('channelAdded', channel);
-    
-    return channel;
-  }
-
-  removeChannel(channelId) {
-    const index = this.channels.findIndex(c => c.id === channelId);
-    
-    if (index === -1) {
-      return false;
-    }
-    
-    const channel = this.channels.splice(index, 1)[0];
-    this.emit('channelRemoved', channel);
-    
-    return true;
-  }
-
-  updateChannel(channelId, updates) {
-    const channel = this.channels.find(c => c.id === channelId);
-    
-    if (!channel) {
-      return false;
-    }
-    
-    Object.assign(channel, updates);
-    this.emit('channelUpdated', channel);
-    
-    return true;
-  }
-
-  getRules() {
-    return [...this.rules];
-  }
-
-  getChannels() {
-    return [...this.channels];
-  }
-
-  getStatus() {
-    return {
-      isRunning: this.isRunning,
-      evaluationIntervalMs: this.evaluationIntervalMs,
-      activeAlertsCount: this.activeAlerts.size,
-      acknowledgedAlertsCount: this.acknowledgedAlerts.size,
-      historySize: this.alertHistory.length,
-      rulesCount: this.rules.length,
-      channelsCount: this.channels.length,
-      enabledChannelsCount: this.channels.filter(c => c.enabled).length
-    };
-  }
-}
-
-const defaultAlertingService = new AlertingService();
-
-module.exports = AlertingService;
-module.exports.default = defaultAlertingService;
+Alert ID: ${
