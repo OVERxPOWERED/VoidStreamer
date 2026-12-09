@@ -1,0 +1,1 @@
+{"action": "read", "paths": ["tests/integration/stream-scheduler.integration.test.js", "tests/integration/alerting-service.integration.test.js", "src/services/notification-preferences.service.js", "src/services/notification-history.service.js", "src/services/alerting.service.js"]}
