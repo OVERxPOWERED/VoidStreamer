@@ -5,6 +5,210 @@ const { spawn } = require('child_process');
 const ffmpegStatic = require('ffmpeg-static');
 const StructuredLoggingService = require('./structured-logging-service');
 
+class SegmentManager extends EventEmitter {
+  constructor(options = {}) {
+    super();
+    this.logger = options.logger;
+    this.enableAdaptiveSegmentation = options.enableAdaptiveSegmentation !== false;
+    this.segments = new Map(); // streamId -> Array of segment objects
+    this.currentSegments = new Map(); // streamId -> current segment info
+    this.segmentCounter = new Map(); // streamId -> counter
+  }
+
+  startSegment(streamId, quality) {
+    if (!this.enableAdaptiveSegmentation) {
+      return null;
+    }
+
+    const counter = (this.segmentCounter.get(streamId) || 0) + 1;
+    this.segmentCounter.set(streamId, counter);
+
+    const segment = {
+      id: `${streamId}_seg_${counter}`,
+      streamId,
+      quality,
+      startTime: Date.now(),
+      endTime: null,
+      filepath: null,
+      duration: 0,
+      status: 'recording'
+    };
+
+    if (!this.segments.has(streamId)) {
+      this.segments.set(streamId, []);
+    }
+    this.segments.get(streamId).push(segment);
+    this.currentSegments.set(streamId, segment);
+
+    this.logger.debug('Segment started', { streamId, segmentId: segment.id, quality });
+    return segment;
+  }
+
+  onQualityChange(streamId, newQuality) {
+    if (!this.enableAdaptiveSegmentation) {
+      return null;
+    }
+
+    const currentSegment = this.currentSegments.get(streamId);
+    if (currentSegment && currentSegment.quality !== newQuality) {
+      this._finalizeCurrentSegment(streamId);
+      return this.startSegment(streamId, newQuality);
+    }
+    return currentSegment;
+  }
+
+  _finalizeCurrentSegment(streamId) {
+    const currentSegment = this.currentSegments.get(streamId);
+    if (currentSegment && currentSegment.status === 'recording') {
+      currentSegment.endTime = Date.now();
+      currentSegment.duration = currentSegment.endTime - currentSegment.startTime;
+      currentSegment.status = 'completed';
+      
+      this.logger.debug('Segment finalized', { 
+        streamId, 
+        segmentId: currentSegment.id, 
+        quality: currentSegment.quality,
+        duration: currentSegment.duration 
+      });
+      
+      this.emit('segmentCreated', {
+        streamId,
+        segment: { ...currentSegment }
+      });
+    }
+    this.currentSegments.delete(streamId);
+  }
+
+  setSegmentFilepath(streamId, filepath) {
+    const currentSegment = this.currentSegments.get(streamId);
+    if (currentSegment) {
+      currentSegment.filepath = filepath;
+    }
+  }
+
+  getSegments(streamId) {
+    return this.segments.get(streamId) || [];
+  }
+
+  getCompletedSegments(streamId) {
+    const segments = this.segments.get(streamId) || [];
+    return segments.filter(s => s.status === 'completed' && s.filepath);
+  }
+
+  async finalizeRecording(streamId, outputPath, options = {}) {
+    const segments = this.getCompletedSegments(streamId);
+    
+    if (segments.length === 0) {
+      this.logger.warn('No completed segments to merge', { streamId });
+      return { success: false, error: 'No segments to merge' };
+    }
+
+    if (segments.length === 1) {
+      // Single segment, just copy/move
+      try {
+        fs.copyFileSync(segments[0].filepath, outputPath);
+        this.logger.info('Single segment copied as final recording', { 
+          streamId, 
+          outputPath,
+          segmentId: segments[0].id 
+        });
+        return { success: true, outputPath, segmentCount: 1 };
+      } catch (err) {
+        this.logger.error('Failed to copy single segment', { streamId, error: err.message });
+        return { success: false, error: err.message };
+      }
+    }
+
+    // Multiple segments - use ffmpeg concat demuxer
+    const concatFile = `${outputPath}.concat.txt`;
+    const validSegments = segments.filter(s => fs.existsSync(s.filepath));
+    
+    if (validSegments.length === 0) {
+      return { success: false, error: 'No valid segment files found' };
+    }
+
+    try {
+      // Create concat file
+      const concatContent = validSegments
+        .map(s => `file '${path.resolve(s.filepath).replace(/'/g, "'\\''")}'`)
+        .join('\n');
+      fs.writeFileSync(concatFile, concatContent);
+
+      // Run ffmpeg concat
+      const result = await this._runFFmpegConcat(concatFile, outputPath, options);
+      
+      // Cleanup concat file
+      try { fs.unlinkSync(concatFile); } catch (_) {}
+
+      if (result.success) {
+        this.logger.info('Recording finalized with segment merging', {
+          streamId,
+          outputPath,
+          segmentCount: validSegments.length,
+          totalDuration: validSegments.reduce((sum, s) => sum + s.duration, 0)
+        });
+        
+        this.emit('recordingFinalized', {
+          streamId,
+          outputPath,
+          segmentCount: validSegments.length,
+          segments: validSegments.map(s => ({ id: s.id, quality: s.quality, duration: s.duration }))
+        });
+      }
+
+      return result;
+    } catch (err) {
+      this.logger.error('Failed to finalize recording', { streamId, error: err.message });
+      try { fs.unlinkSync(concatFile); } catch (_) {}
+      return { success: false, error: err.message };
+    }
+  }
+
+  _runFFmpegConcat(concatFile, outputPath, options) {
+    return new Promise((resolve) => {
+      const args = [
+        '-f', 'concat',
+        '-safe', '0',
+        '-i', concatFile,
+        '-c', options.videoCodec || 'copy',
+        '-c:a', options.audioCodec || 'copy',
+        '-y',
+        outputPath
+      ];
+
+      const ffmpegPath = ffmpegStatic || 'ffmpeg';
+      const proc = spawn(ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      
+      let stderr = '';
+      proc.stderr.on('data', (data) => { stderr += data.toString(); });
+      
+      proc.on('close', (code) => {
+        if (code === 0) {
+          resolve({ success: true, outputPath });
+        } else {
+          resolve({ success: false, error: `FFmpeg exited with code ${code}: ${stderr}` });
+        }
+      });
+      
+      proc.on('error', (err) => {
+        resolve({ success: false, error: err.message });
+      });
+    });
+  }
+
+  cleanup(streamId) {
+    const segments = this.segments.get(streamId) || [];
+    for (const segment of segments) {
+      if (segment.filepath && fs.existsSync(segment.filepath)) {
+        try { fs.unlinkSync(segment.filepath); } catch (_) {}
+      }
+    }
+    this.segments.delete(streamId);
+    this.currentSegments.delete(streamId);
+    this.segmentCounter.delete(streamId);
+  }
+}
+
 class StreamRecordingService extends EventEmitter {
   constructor(options = {}) {
     super();
@@ -14,9 +218,18 @@ class StreamRecordingService extends EventEmitter {
     this.defaultMaxDuration = options.defaultMaxDuration || 3600000; // 1 hour default
     this.storagePath = options.storagePath || path.join(process.cwd(), 'recordings');
     this.cleanupInterval = options.cleanupInterval || 300000; // 5 minutes
+    this.enableAdaptiveSegmentation = options.enableAdaptiveSegmentation !== false;
     
     this.recordings = new Map();
     this.cleanupTimer = null;
+    this.segmentManager = new SegmentManager({
+      logger: this.logger,
+      enableAdaptiveSegmentation: this.enableAdaptiveSegmentation
+    });
+    
+    // Forward segment events
+    this.segmentManager.on('segmentCreated', (data) => this.emit('segmentCreated', data));
+    this.segmentManager.on('recordingFinalized', (data) => this.emit('recordingFinalized', data));
     
     this._ensureStorageDirectory();
     this._startCleanupJob();
@@ -95,6 +308,7 @@ class StreamRecordingService extends EventEmitter {
       format: options.format || 'hls',
       videoCodec: options.videoCodec || 'copy',
       audioCodec: options.audioCodec || 'copy',
+      enableAdaptiveSegmentation: options.enableAdaptiveSegmentation !== false,
       ...options
     };
 
@@ -111,30 +325,28 @@ class StreamRecordingService extends EventEmitter {
       ffmpegProcess: null,
       segmentCount: 0,
       totalDuration: 0,
-      error: null
+      error: null,
+      currentQuality: null,
+      adaptiveSegmentation: recordingOptions.enableAdaptiveSegmentation
     };
 
     this.recordings.set(recordingId, recording);
 
     try {
       await this._startFFmpegRecording(recording);
-      
       recording.status = 'recording';
-      this.emit('recording:started', { recordingId, streamUrl, options: recordingOptions });
-      this.logger.info('Recording started', { recordingId, streamUrl, options: recordingOptions });
-      
+      this.logger.info('Recording started', { recordingId, streamUrl });
       return recordingId;
-    } catch (error) {
+    } catch (err) {
       recording.status = 'failed';
-      recording.error = error.message;
+      recording.error = err.message;
       recording.endedAt = Date.now();
-      this.emit('recording:error', { recordingId, error: error.message });
-      this.logger.error('Failed to start recording', { recordingId, error: error.message });
-      throw error;
+      this.logger.error('Failed to start recording', { recordingId, error: err.message });
+      throw err;
     }
   }
 
-  _startFFmpegRecording(recording) {
+  async _startFFmpegRecording(recording) {
     return new Promise((resolve, reject) => {
       const args = [
         '-i', recording.streamUrl,
@@ -144,238 +356,140 @@ class StreamRecordingService extends EventEmitter {
         '-hls_time', recording.options.segmentDuration.toString(),
         '-hls_list_size', '0',
         '-hls_segment_filename', recording.segmentPattern,
-        '-hls_playlist_type', 'event',
         '-y',
         recording.manifestPath
       ];
 
-      const ffmpegProcess = spawn(ffmpegStatic, args, {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        detached: false
-      });
-
-      recording.ffmpegProcess = ffmpegProcess;
-
-      let stderrBuffer = '';
+      const ffmpegPath = ffmpegStatic || 'ffmpeg';
+      const proc = spawn(ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
       
-      ffmpegProcess.stderr.on('data', (data) => {
-        stderrBuffer += data.toString();
-        
-        const lines = stderrBuffer.split('\n');
-        stderrBuffer = lines.pop() || '';
-        
-        for (const line of lines) {
-          if (line.includes('segment') && line.includes('.ts')) {
-            recording.segmentCount++;
-          }
-        }
+      recording.ffmpegProcess = proc;
+      
+      let stderr = '';
+      proc.stderr.on('data', (data) => { 
+        stderr += data.toString();
+        this._parseFFmpegProgress(recording, data.toString());
       });
-
-      ffmpegProcess.on('error', (error) => {
-        recording.status = 'failed';
-        recording.error = error.message;
-        recording.endedAt = Date.now();
-        reject(error);
-      });
-
-      ffmpegProcess.on('close', (code) => {
-        recording.endedAt = Date.now();
-        recording.totalDuration = recording.endedAt - recording.startedAt;
-        
+      
+      proc.on('close', (code) => {
         if (code === 0) {
-          recording.status = 'completed';
-          this.emit('recording:stopped', { 
-            recordingId: recording.id, 
-            duration: recording.totalDuration,
-            segmentCount: recording.segmentCount
-          });
-          this.logger.info('Recording completed', { 
-            recordingId: recording.id, 
-            duration: recording.totalDuration,
-            segmentCount: recording.segmentCount
-          });
+          resolve();
         } else {
-          recording.status = 'failed';
-          recording.error = `FFmpeg exited with code ${code}: ${stderrBuffer}`;
-          this.emit('recording:error', { 
-            recordingId: recording.id, 
-            error: recording.error 
-          });
-          this.logger.error('Recording failed', { 
-            recordingId: recording.id, 
-            code, 
-            stderr: stderrBuffer 
-          });
+          reject(new Error(`FFmpeg exited with code ${code}: ${stderr}`));
         }
       });
-
-      setTimeout(() => {
-        if (recording.status === 'starting') {
-          recording.status = 'recording';
-          resolve();
-        }
-      }, 2000);
+      
+      proc.on('error', (err) => {
+        reject(err);
+      });
+      
+      // Give it a moment to start
+      setTimeout(() => resolve(), 1000);
     });
+  }
+
+  _parseFFmpegProgress(recording, output) {
+    // Parse segment creation from ffmpeg output
+    const segmentMatch = output.match(/segment[_\s]?(\d+)\.ts/);
+    if (segmentMatch) {
+      recording.segmentCount = parseInt(segmentMatch[1], 10);
+    }
   }
 
   async stopRecording(recordingId) {
     const recording = this.recordings.get(recordingId);
-    
     if (!recording) {
       throw new Error(`Recording not found: ${recordingId}`);
     }
 
     if (recording.status !== 'recording' && recording.status !== 'starting') {
-      throw new Error(`Recording is not active: ${recordingId} (status: ${recording.status})`);
+      throw new Error(`Recording not in progress: ${recordingId}`);
     }
 
     return new Promise((resolve, reject) => {
       if (recording.ffmpegProcess) {
-        recording.ffmpegProcess.on('close', () => {
-          recording.endedAt = Date.now();
-          recording.totalDuration = recording.endedAt - recording.startedAt;
-          recording.status = 'completed';
-          
-          this.emit('recording:stopped', { 
-            recordingId, 
-            duration: recording.totalDuration,
-            segmentCount: recording.segmentCount
-          });
-          this.logger.info('Recording stopped', { 
-            recordingId, 
-            duration: recording.totalDuration,
-            segmentCount: recording.segmentCount
-          });
-          resolve();
+        recording.ffmpegProcess.on('close', async (code) => {
+          try {
+            await this._finalizeRecording(recording);
+            resolve(recording);
+          } catch (err) {
+            reject(err);
+          }
         });
-
+        
         recording.ffmpegProcess.kill('SIGTERM');
         
+        // Force kill after 10 seconds
         setTimeout(() => {
           if (recording.ffmpegProcess && !recording.ffmpegProcess.killed) {
             recording.ffmpegProcess.kill('SIGKILL');
           }
-        }, 5000);
+        }, 10000);
       } else {
-        recording.status = 'failed';
-        recording.error = 'No FFmpeg process found';
-        recording.endedAt = Date.now();
-        reject(new Error('No FFmpeg process found'));
+        this._finalizeRecording(recording).then(resolve).catch(reject);
       }
     });
   }
 
-  getRecordingStatus(recordingId) {
-    const recording = this.recordings.get(recordingId);
+  async _finalizeRecording(recording) {
+    recording.status = 'completed';
+    recording.endedAt = Date.now();
+    recording.totalDuration = recording.endedAt - recording.startedAt;
+
+    // Finalize any active segment
+    if (recording.adaptiveSegmentation) {
+      this.segmentManager._finalizeCurrentSegment(recording.id);
+    }
+
+    // Merge segments if adaptive segmentation enabled
+    if (recording.adaptiveSegmentation) {
+      const outputPath = path.join(recording.directory, 'recording_merged.ts');
+      const result = await this.segmentManager.finalizeRecording(
+        recording.id, 
+        outputPath,
+        {
+          videoCodec: recording.options.videoCodec,
+          audioCodec: recording.options.audioCodec
+        }
+      );
+      
+      if (result.success) {
+        recording.mergedOutputPath = result.outputPath;
+        recording.segmentCount = result.segmentCount || recording.segmentCount;
+      } else {
+        this.logger.warn('Segment merging failed, keeping original segments', { 
+          recordingId: recording.id, 
+          error: result.error 
+        });
+      }
+    }
+
+    this.logger.info('Recording completed', { 
+      recordingId: recording.id, 
+      duration: recording.totalDuration,
+      segmentCount: recording.segmentCount 
+    });
     
-    if (!recording) {
+    return recording;
+  }
+
+  async onQualityChange(recordingId, newQuality) {
+    const recording = this.recordings.get(recordingId);
+    if (!recording || recording.status !== 'recording') {
       return null;
     }
 
-    const status = {
-      id: recording.id,
-      streamUrl: recording.streamUrl,
-      status: recording.status,
-      startedAt: recording.startedAt,
-      endedAt: recording.endedAt,
-      duration: recording.endedAt ? recording.endedAt - recording.startedAt : Date.now() - recording.startedAt,
-      segmentCount: recording.segmentCount,
-      totalDuration: recording.totalDuration,
-      options: recording.options,
-      error: recording.error,
-      manifestUrl: recording.status === 'completed' || recording.status === 'recording' 
-        ? `/recordings/${recordingId}/playlist.m3u8` 
-        : null
-    };
+    if (!recording.adaptiveSegmentation) {
+      recording.currentQuality = newQuality;
+      return recording.currentQuality;
+    }
 
-    return status;
-  }
-
-  listRecordings(filter = {}) {
-    const recordings = [];
-    
-    for (const recording of this.recordings.values()) {
-      if (filter.status && recording.status !== filter.status) {
-        continue;
-      }
+    if (recording.currentQuality !== newQuality) {
+      this.logger.info('Quality change detected', { 
+        recordingId, 
+        oldQuality: recording.currentQuality, 
+        newQuality 
+      });
       
-      if (filter.since && recording.startedAt < filter.since) {
-        continue;
-      }
-      
-      recordings.push(this.getRecordingStatus(recording.id));
-    }
-    
-    return recordings.sort((a, b) => b.startedAt - a.startedAt);
-  }
-
-  _deleteRecordingFiles(recordingId) {
-    const recording = this.recordings.get(recordingId);
-    
-    if (!recording) {
-      return;
-    }
-
-    try {
-      if (fs.existsSync(recording.directory)) {
-        const files = fs.readdirSync(recording.directory);
-        for (const file of files) {
-          fs.unlinkSync(path.join(recording.directory, file));
-        }
-        fs.rmdirSync(recording.directory);
-      }
-    } catch (error) {
-      this.logger.error('Failed to delete recording files', { recordingId, error: error.message });
-    }
-  }
-
-  async getRecordingManifest(recordingId) {
-    const recording = this.recordings.get(recordingId);
-    
-    if (!recording) {
-      throw new Error(`Recording not found: ${recordingId}`);
-    }
-
-    if (!fs.existsSync(recording.manifestPath)) {
-      throw new Error(`Manifest not found for recording: ${recordingId}`);
-    }
-
-    return fs.readFileSync(recording.manifestPath, 'utf8');
-  }
-
-  async getRecordingSegment(recordingId, segmentName) {
-    const recording = this.recordings.get(recordingId);
-    
-    if (!recording) {
-      throw new Error(`Recording not found: ${recordingId}`);
-    }
-
-    const segmentPath = path.join(recording.directory, segmentName);
-    
-    if (!fs.existsSync(segmentPath)) {
-      throw new Error(`Segment not found: ${segmentName}`);
-    }
-
-    return fs.createReadStream(segmentPath);
-  }
-
-  shutdown() {
-    if (this.cleanupTimer) {
-      clearInterval(this.cleanupTimer);
-      this.cleanupTimer = null;
-    }
-
-    const stopPromises = [];
-    for (const [recordingId, recording] of this.recordings.entries()) {
-      if (recording.status === 'recording' || recording.status === 'starting') {
-        stopPromises.push(this.stopRecording(recordingId).catch(err => {
-          this.logger.error('Error stopping recording during shutdown', { recordingId, error: err.message });
-        }));
-      }
-    }
-
-    return Promise.all(stopPromises);
-  }
-}
-
-module.exports = StreamRecordingService;
+      // Finalize current segment and start new one
+      const newSegment = this.segmentManager.onQualityChange
