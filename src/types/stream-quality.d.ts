@@ -5,7 +5,7 @@
  * and recording configuration to enable DVR and quality switching features.
  * 
  * @module types/stream-quality
- * @version 1.0.0
+ * @version 2.0.0
  */
 
 import type { StreamSource } from './common.js';
@@ -159,341 +159,282 @@ export interface RecordingOptions {
   /** Specific quality IDs to record (if not recording all) */
   qualityIds?: string[];
   
-  /** Enable real-time transcoding during recording */
-  transcode?: {
-    /** Target video codec */
-    videoCodec?: VideoCodec;
-    /** Target video bitrate */
-    videoBitrate?: number;
-    /** Target resolution */
-    resolution?: Resolution;
-    /** Target audio codec */
-    audioCodec?: AudioCodec;
-    /** Target audio bitrate */
-    audioBitrate?: number;
-    /** FFmpeg preset */
-    preset?: 'ultrafast' | 'superfast' | 'veryfast' | 'faster' | 'fast' | 'medium' | 'slow' | 'slower' | 'veryslow';
-  };
+  /** Whether to include metadata in recording */
+  includeMetadata: boolean;
   
-  /** Segment retention policy */
-  retention?: {
-    /** Maximum number of segments to keep */
-    maxSegments?: number;
-    /** Maximum age in seconds */
-    maxAge?: number;
-    /** Delete segments after recording completes */
-    deleteOnComplete?: boolean;
-  };
+  /** Whether to split recording on stream interruption */
+  splitOnInterruption: boolean;
   
-  /** Metadata to embed in recording */
-  metadata?: RecordingMetadata;
-  
-  /** Callback for recording progress updates */
-  onProgress?: (progress: RecordingProgress) => void;
-  
-  /** Callback for recording errors */
-  onError?: (error: Error) => void;
-  
-  /** Callback when recording completes */
-  onComplete?: (result: RecordingResult) => void;
+  /** Maximum file size per segment in bytes (0 = unlimited) */
+  maxSegmentSize: number;
 }
 
 /**
- * Metadata to embed in recorded files
- */
-export interface RecordingMetadata {
-  /** Stream title */
-  title: string;
-  
-  /** Streamer/channel name */
-  streamer?: string;
-  
-  /** Platform the stream originated from */
-  platform: StreamPlatform;
-  
-  /** Original stream URL */
-  sourceUrl: string;
-  
-  /** Recording start timestamp (ISO 8601) */
-  recordedAt: string;
-  
-  /** Quality ID that was recorded */
-  qualityId: string;
-  
-  /** Resolution of recorded stream */
-  resolution: Resolution;
-  
-  /** Bitrate of recorded stream */
-  bitrate: number;
-  
-  /** Video codec used */
-  videoCodec: VideoCodec;
-  
-  /** Audio codec used */
-  audioCodec: AudioCodec;
-  
-  /** Custom tags */
-  tags?: string[];
-  
-  /** Category/game being streamed */
-  category?: string;
-  
-  /** Language of the stream */
-  language?: string;
-  
-  /** Whether the stream was live at recording time */
-  wasLive: boolean;
-  
-  /** Custom key-value metadata */
-  custom?: Record<string, string>;
-}
-
-/**
- * Recording progress information
- */
-export interface RecordingProgress {
-  /** Current recording duration in seconds */
-  currentDuration: number;
-  
-  /** Total expected duration in seconds (if known) */
-  totalDuration?: number;
-  
-  /** Current file size in bytes */
-  fileSize: number;
-  
-  /** Current bitrate in bits per second */
-  currentBitrate: number;
-  
-  /** Number of segments written */
-  segmentsWritten: number;
-  
-  /** Recording status */
-  status: 'starting' | 'recording' | 'paused' | 'finalizing' | 'completed' | 'failed';
-  
-  /** Estimated time remaining in seconds */
-  estimatedTimeRemaining?: number;
-  
-  /** Current download speed in bytes/second */
-  downloadSpeed?: number;
-}
-
-/**
- * Result of a completed recording
- */
-export interface RecordingResult {
-  /** Whether recording completed successfully */
-  success: boolean;
-  
-  /** Output file path(s) */
-  outputPaths: string[];
-  
-  /** Total recording duration in seconds */
-  duration: number;
-  
-  /** Total file size in bytes */
-  totalSize: number;
-  
-  /** Average bitrate in bits per second */
-  averageBitrate: number;
-  
-  /** Number of segments recorded */
-  segmentCount: number;
-  
-  /** Any errors that occurred (non-fatal) */
-  warnings?: string[];
-  
-  /** Error if recording failed */
-  error?: Error;
-  
-  /** Recording metadata */
-  metadata: RecordingMetadata;
-  
-  /** Start timestamp */
-  startedAt: Date;
-  
-  /** End timestamp */
-  endedAt: Date;
-}
-
-/**
- * Complete stream metadata including all available qualities
- */
-export interface StreamMetadata {
-  /** Unique stream identifier */
-  id: string;
-  
-  /** Stream title */
-  title: string;
-  
-  /** Streamer/channel name */
-  streamer: string;
-  
-  /** Platform the stream is on */
-  platform: StreamPlatform;
-  
-  /** Stream URL */
-  url: string;
-  
-  /** Thumbnail image URL */
-  thumbnail?: string;
-  
-  /** Whether the stream is currently live */
-  isLive: boolean;
-  
-  /** Stream category/game */
-  category?: string;
-  
-  /** Stream tags */
-  tags?: string[];
-  
-  /** Stream language */
-  language?: string;
-  
-  /** Viewer count (if live) */
-  viewerCount?: number;
-  
-  /** Stream start time (if live) */
-  startedAt?: Date;
-  
-  /** All available quality options */
-  qualities: StreamQuality[];
-  
-  /** Default/recommended quality ID */
-  defaultQualityId?: string;
-  
-  /** Whether stream is age-restricted */
-  isMature?: boolean;
-  
-  /** Whether stream has DRM protection */
-  hasDrm?: boolean;
-  
-  /** Stream description */
-  description?: string;
-  
-  /** Additional platform-specific metadata */
-  platformData?: Record<string, unknown>;
-  
-  /** Metadata fetch timestamp */
-  fetchedAt: Date;
-}
-
-/**
- * Quality selection result with reasoning
- */
-export interface QualitySelectionResult {
-  /** Selected quality */
-  quality: StreamQuality;
-  
-  /** Reason for selection */
-  reason: 'exact_match' | 'closest_match' | 'fallback' | 'adaptive' | 'user_preference' | 'highest_available' | 'lowest_available';
-  
-  /** Alternative qualities that were considered */
-  alternatives: StreamQuality[];
-  
-  /** Selection score (higher = better match) */
-  score: number;
-}
-
-/**
- * Adaptive bitrate streaming configuration
+ * Configuration for adaptive bitrate selection algorithm
  */
 export interface AdaptiveBitrateConfig {
-  /** Enable ABR */
-  enabled: boolean;
+  /** Minimum acceptable bitrate in bits per second */
+  minBitrate: number;
   
-  /** Initial quality to start with */
-  initialQuality?: 'auto' | 'highest' | 'lowest' | string;
+  /** Maximum acceptable bitrate in bits per second */
+  maxBitrate: number;
   
-  /** Minimum buffer length in seconds before switching up */
-  minBufferLength: number;
+  /** Preferred video codecs in priority order */
+  preferredCodecs: VideoCodec[];
   
-  /** Maximum buffer length in seconds */
-  maxBufferLength: number;
+  /** Fallback video codecs if preferred unavailable */
+  fallbackCodecs: VideoCodec[];
+  
+  /** Preferred audio codecs in priority order */
+  preferredAudioCodecs: AudioCodec[];
+  
+  /** Fallback audio codecs if preferred unavailable */
+  fallbackAudioCodecs: AudioCodec[];
+  
+  /** Target buffer duration in seconds */
+  targetBufferDuration: number;
+  
+  /** Minimum buffer duration before quality upgrade in seconds */
+  minBufferForUpgrade: number;
+  
+  /** Maximum buffer duration before quality downgrade in seconds */
+  maxBufferForDowngrade: number;
   
   /** Bandwidth estimation window in seconds */
-  bandwidthWindow: number;
-  
-  /** Switch up threshold (bandwidth / bitrate ratio) */
-  switchUpThreshold: number;
-  
-  /** Switch down threshold (bandwidth / bitrate ratio) */
-  switchDownThreshold: number;
+  bandwidthEstimationWindow: number;
   
   /** Minimum time between quality switches in seconds */
   minSwitchInterval: number;
   
-  /** Custom bandwidth estimator */
-  bandwidthEstimator?: 'default' | 'ewma' | 'harmonic' | ((samples: number[]) => number);
+  /** Enable automatic quality switching based on bandwidth */
+  autoSwitch: boolean;
   
-  /** Callback when quality changes */
-  onQualityChange?: (newQuality: StreamQuality, reason: string) => void;
+  /** Prefer lower latency over higher quality */
+  preferLowLatency: boolean;
+  
+  /** Maximum allowed latency in milliseconds */
+  maxLatencyMs: number;
+  
+  /** Custom weight for resolution in quality scoring (0-1) */
+  resolutionWeight: number;
+  
+  /** Custom weight for bitrate in quality scoring (0-1) */
+  bitrateWeight: number;
+  
+  /** Custom weight for codec efficiency in quality scoring (0-1) */
+  codecWeight: number;
+  
+  /** Custom weight for latency in quality scoring (0-1) */
+  latencyWeight: number;
+  
+  /** Custom weight for stability in quality scoring (0-1) */
+  stabilityWeight: number;
 }
 
 /**
- * Stream quality manifest for HLS/DASH
+ * Quality scoring components for intelligent stream selection
  */
-export interface QualityManifest {
-  /** Manifest format */
-  format: 'hls' | 'dash';
+export interface QualityScore {
+  /** Resolution score (0-100) */
+  resolution: number;
   
-  /** Manifest URL */
+  /** Bitrate score (0-100) */
+  bitrate: number;
+  
+  /** Codec efficiency score (0-100) */
+  codec: number;
+  
+  /** Latency score (0-100, lower latency = higher score) */
+  latency: number;
+  
+  /** Stability score (0-100, based on historical performance) */
+  stability: number;
+  
+  /** Composite weighted score (0-100) */
+  composite: number;
+  
+  /** Individual component weights used for scoring */
+  weights: {
+    resolution: number;
+    bitrate: number;
+    codec: number;
+    latency: number;
+    stability: number;
+  };
+}
+
+/**
+ * Represents a stream variant for adaptive bitrate selection
+ */
+export interface StreamVariant {
+  /** Unique identifier for this variant */
+  id: string;
+  
+  /** Direct stream URL */
   url: string;
   
-  /** Parsed quality levels */
-  qualities: StreamQuality[];
+  /** Quality label (e.g., "1080p60", "720p") */
+  quality: string;
   
-  /** Master playlist content (raw) */
-  rawContent?: string;
+  /** Video codec */
+  codec: VideoCodec;
   
-  /** Manifest fetch timestamp */
-  fetchedAt: Date;
+  /** Audio codec */
+  audioCodec: AudioCodec;
   
-  /** Manifest expiry timestamp (if known) */
-  expiresAt?: Date;
+  /** Video bitrate in bits per second */
+  bitrate: number;
+  
+  /** Audio bitrate in bits per second */
+  audioBitrate: number;
+  
+  /** Total bitrate in bits per second */
+  totalBitrate: number;
+  
+  /** Video resolution */
+  resolution: Resolution;
+  
+  /** Frame rate */
+  frameRate?: number;
+  
+  /** Streaming protocol */
+  protocol: 'hls' | 'dash' | 'progressive' | 'webrtc' | 'rtmp' | 'srt';
+  
+  /** MIME type */
+  mimeType?: string;
+  
+  /** Whether this variant is currently available */
+  isAvailable: boolean;
+  
+  /** DRM information if applicable */
+  drm?: {
+    type: 'widevine' | 'playready' | 'fairplay' | 'clearkey';
+    licenseUrl?: string;
+    certificateUrl?: string;
+  };
+  
+  /** Segment duration in seconds (for HLS/DASH) */
+  segmentDuration?: number;
+  
+  /** Average segment size in bytes */
+  avgSegmentSize?: number;
+  
+  /** Estimated latency in milliseconds */
+  estimatedLatencyMs?: number;
+  
+  /** Historical stability score (0-1) */
+  stabilityScore?: number;
+  
+  /** Additional metadata */
+  metadata?: Record<string, unknown>;
 }
 
 /**
- * Type guard to check if a resolution is video (not audio-only)
+ * Result of quality selection algorithm
  */
-export function isVideoResolution(resolution: Resolution): boolean {
-  return resolution !== 'audio_only' && resolution !== 'unknown';
+export interface QualitySelectionResult {
+  /** Selected variant */
+  variant: StreamVariant | null;
+  
+  /** Quality score of selected variant */
+  score: QualityScore | null;
+  
+  /** Reason for selection */
+  reason: 'exact_match' | 'closest_match' | 'fallback' | 'bandwidth_adaptation' | 'codec_preference' | 'unavailable';
+  
+  /** All evaluated variants with their scores */
+  evaluatedVariants: Array<{
+    variant: StreamVariant;
+    score: QualityScore;
+  }>;
+  
+  /** Whether adaptive switching is recommended */
+  shouldAdapt: boolean;
+  
+  /** Recommended next variant for preloading */
+  nextVariant?: StreamVariant;
 }
 
 /**
- * Type guard to check if a quality has video
+ * Bandwidth estimation result
  */
-export function hasVideo(quality: StreamQuality): boolean {
-  return isVideoResolution(quality.resolution) && quality.videoBitrate > 0;
+export interface BandwidthEstimate {
+  /** Estimated bandwidth in bits per second */
+  bandwidthBps: number;
+  
+  /** Confidence level (0-1) */
+  confidence: number;
+  
+  /** Sample count used for estimation */
+  sampleCount: number;
+  
+  /** Time window of samples in milliseconds */
+  windowMs: number;
+  
+  /** Trend direction */
+  trend: 'increasing' | 'decreasing' | 'stable';
+  
+  /** Timestamp of estimation */
+  timestamp: number;
 }
 
 /**
- * Type guard to check if a quality is audio-only
+ * Quality switch event data
  */
-export function isAudioOnly(quality: StreamQuality): boolean {
-  return quality.resolution === 'audio_only' || (quality.videoBitrate === 0 && quality.audioBitrate > 0);
+export interface QualitySwitchEvent {
+  /** Previous variant */
+  fromVariant: StreamVariant | null;
+  
+  /** New variant */
+  toVariant: StreamVariant;
+  
+  /** Reason for switch */
+  reason: 'bandwidth_change' | 'buffer_underrun' | 'buffer_overrun' | 'user_request' | 'codec_change' | 'error_recovery';
+  
+  /** Bandwidth at time of switch */
+  bandwidthBps: number;
+  
+  /** Buffer level at time of switch in seconds */
+  bufferLevel: number;
+  
+  /** Timestamp of switch */
+  timestamp: number;
 }
 
 /**
- * Compare two resolutions by quality (higher = better)
+ * Type for the quality selection algorithm function
  */
-export function compareResolutions(a: Resolution, b: Resolution): number {
-  const order: Resolution[] = [
-    '4320p', '2160p', '1440p', '1080p', '720p', '480p', '360p', '240p', '144p', 'audio_only', 'unknown'
-  ];
-  const aIndex = order.indexOf(a);
-  const bIndex = order.indexOf(b);
-  if (aIndex === -1 && bIndex === -1) return 0;
-  if (aIndex === -1) return 1;
-  if (bIndex === -1) return -1;
-  return bIndex - aIndex; // Higher index = lower quality
-}
+export type QualitySelector = (
+  variants: StreamVariant[],
+  config: AdaptiveBitrateConfig,
+  bandwidthEstimate?: BandwidthEstimate,
+  currentVariant?: StreamVariant | null
+) => QualitySelectionResult;
 
 /**
- * Get total bitrate from quality
+ * Default adaptive bitrate configuration
  */
-export function getTotalBitrate(quality: StreamQuality): number {
-  return quality.videoBitrate + quality.audioBitrate;
-}
+export const DEFAULT_ADAPTIVE_BITRATE_CONFIG: AdaptiveBitrateConfig = {
+  minBitrate: 500_000,        // 500 kbps
+  maxBitrate: 50_000_000,     // 50 Mbps
+  preferredCodecs: ['h265', 'av1', 'vp9', 'h264'],
+  fallbackCodecs: ['h264', 'vp8'],
+  preferredAudioCodecs: ['opus', 'aac'],
+  fallbackAudioCodecs: ['mp3', 'vorbis'],
+  targetBufferDuration: 30,
+  minBufferForUpgrade: 15,
+  maxBufferForDowngrade: 5,
+  bandwidthEstimationWindow: 10,
+  minSwitchInterval: 5,
+  autoSwitch: true,
+  preferLowLatency: false,
+  maxLatencyMs: 5000,
+  resolutionWeight: 0.3,
+  bitrateWeight: 0.25,
+  codecWeight: 0.2,
+  latencyWeight: 0.15,
+  stabilityWeight: 0.1,
+};
 
 /**
  * Default quality selection options
@@ -507,30 +448,111 @@ export const DEFAULT_QUALITY_SELECTION_OPTIONS: QualitySelectionOptions = {
 /**
  * Default recording options
  */
-export const DEFAULT_RECORDING_OPTIONS: Partial<RecordingOptions> = {
+export const DEFAULT_RECORDING_OPTIONS: RecordingOptions = {
   format: 'mp4',
   segmentDuration: 10,
   maxDuration: 0,
+  outputPath: './recordings',
   recordAllQualities: false,
-  fileNamePattern: '{title}_{quality}_{timestamp}.{format}',
-  retention: {
-    maxSegments: 100,
-    maxAge: 86400, // 24 hours
-    deleteOnComplete: false,
-  },
+  includeMetadata: true,
+  splitOnInterruption: true,
+  maxSegmentSize: 0,
 };
 
 /**
- * Default adaptive bitrate config
+ * Selects the best stream variant based on adaptive bitrate configuration
+ * 
+ * @param variants - Available stream variants
+ * @param config - Adaptive bitrate configuration
+ * @param bandwidthEstimate - Optional current bandwidth estimate
+ * @param currentVariant - Currently playing variant (for switch hysteresis)
+ * @returns Quality selection result with chosen variant and scoring details
  */
-export const DEFAULT_ADAPTIVE_BITRATE_CONFIG: AdaptiveBitrateConfig = {
-  enabled: true,
-  initialQuality: 'auto',
-  minBufferLength: 10,
-  maxBufferLength: 60,
-  bandwidthWindow: 5,
-  switchUpThreshold: 1.5,
-  switchDownThreshold: 0.8,
-  minSwitchInterval: 5,
-  bandwidthEstimator: 'ewma',
-};
+export function selectBestVariant(
+  variants: StreamVariant[],
+  config: AdaptiveBitrateConfig,
+  bandwidthEstimate?: BandwidthEstimate,
+  currentVariant?: StreamVariant | null
+): QualitySelectionResult {
+  // Filter available variants
+  const availableVariants = variants.filter(v => v.isAvailable);
+  
+  if (availableVariants.length === 0) {
+    return {
+      variant: null,
+      score: null,
+      reason: 'unavailable',
+      evaluatedVariants: [],
+      shouldAdapt: false,
+    };
+  }
+  
+  // Filter by bitrate constraints
+  const bitrateFiltered = availableVariants.filter(v => 
+    v.totalBitrate >= config.minBitrate && v.totalBitrate <= config.maxBitrate
+  );
+  
+  const candidates = bitrateFiltered.length > 0 ? bitrateFiltered : availableVariants;
+  
+  // Score each variant
+  const scoredVariants = candidates.map(variant => ({
+    variant,
+    score: calculateQualityScore(variant, config, bandwidthEstimate),
+  }));
+  
+  // Sort by composite score descending
+  scoredVariants.sort((a, b) => b.score.composite - a.score.composite);
+  
+  // Apply hysteresis: prefer current variant if score is close
+  let selected = scoredVariants[0];
+  if (currentVariant && config.autoSwitch) {
+    const currentScored = scoredVariants.find(s => s.variant.id === currentVariant.id);
+    if (currentScored && 
+        (selected.score.composite - currentScored.score.composite) < 5 &&
+        currentScored.score.composite > 70) {
+      selected = currentScored;
+    }
+  }
+  
+  // Determine switch reason
+  let reason: QualitySelectionResult['reason'] = 'exact_match';
+  if (!currentVariant) {
+    reason = 'exact_match';
+  } else if (selected.variant.id !== currentVariant.id) {
+    if (bandwidthEstimate && bandwidthEstimate.bandwidthBps < currentVariant.totalBitrate) {
+      reason = 'bandwidth_adaptation';
+    } else if (config.preferredCodecs.includes(selected.variant.codec) && 
+               !config.preferredCodecs.includes(currentVariant.codec)) {
+      reason = 'codec_preference';
+    } else {
+      reason = 'fallback';
+    }
+  }
+  
+  // Determine next variant for preloading (next lower quality)
+  const currentIndex = scoredVariants.findIndex(s => s.variant.id === selected.variant.id);
+  const nextVariant = currentIndex < scoredVariants.length - 1 
+    ? scoredVariants[currentIndex + 1].variant 
+    : undefined;
+  
+  return {
+    variant: selected.variant,
+    score: selected.score,
+    reason,
+    evaluatedVariants: scoredVariants,
+    shouldAdapt: config.autoSwitch && selected.variant.id !== currentVariant?.id,
+    nextVariant,
+  };
+}
+
+/**
+ * Calculates quality score for a stream variant
+ * 
+ * @param variant - Stream variant to score
+ * @param config - Adaptive bitrate configuration with weights
+ * @param bandwidthEstimate - Optional bandwidth estimate for latency scoring
+ * @returns Quality score with component breakdown
+ */
+export function calculateQualityScore(
+  variant: StreamVariant,
+  config: AdaptiveBitrateConfig,
