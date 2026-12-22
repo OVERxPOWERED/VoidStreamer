@@ -110,6 +110,131 @@ const ERROR_CODES = {
   INVALID_RESPONSE: 'INVALID_RESPONSE'
 };
 
+class StreamVariant {
+  constructor(data = {}) {
+    this.url = data.url || '';
+    this.bandwidth = data.bandwidth || 0;
+    this.width = data.width || 0;
+    this.height = data.height || 0;
+    this.codecs = data.codecs || '';
+    this.frameRate = data.frameRate || 0;
+    this.audioChannels = data.audioChannels || 0;
+    this.audioSampleRate = data.audioSampleRate || 0;
+    this.language = data.language || '';
+    this.isAudioOnly = data.isAudioOnly || false;
+    this.isVideoOnly = data.isVideoOnly || false;
+    this.mimeType = data.mimeType || '';
+    this.segmentDuration = data.segmentDuration || 0;
+    this.averageBitrate = data.averageBitrate || 0;
+    this.peakBitrate = data.peakBitrate || 0;
+    this.resolution = this.width && this.height ? `${this.width}x${this.height}` : '';
+    this.qualityLabel = data.qualityLabel || '';
+  }
+
+  getQualityScore(config = {}) {
+    const weights = config.qualityWeights || {
+      resolution: 0.4,
+      bitrate: 0.3,
+      frameRate: 0.15,
+      audioQuality: 0.1,
+      codecEfficiency: 0.05
+    };
+
+    const maxResolution = config.maxResolution || { width: 3840, height: 2160 };
+    const maxBitrate = config.maxBitrate || 25000000;
+    const maxFrameRate = config.maxFrameRate || 60;
+    const maxAudioBitrate = config.maxAudioBitrate || 384000;
+
+    const resolutionScore = this.width && this.height 
+      ? Math.min(1, (this.width * this.height) / (maxResolution.width * maxResolution.height))
+      : 0;
+
+    const bitrateScore = this.bandwidth 
+      ? Math.min(1, this.bandwidth / maxBitrate)
+      : 0;
+
+    const frameRateScore = this.frameRate 
+      ? Math.min(1, this.frameRate / maxFrameRate)
+      : 0;
+
+    const audioBitrate = this.audioSampleRate * this.audioChannels * 16;
+    const audioQualityScore = audioBitrate 
+      ? Math.min(1, audioBitrate / maxAudioBitrate)
+      : 0;
+
+    const codecEfficiencyScore = this.getCodecEfficiencyScore();
+
+    return (
+      resolutionScore * weights.resolution +
+      bitrateScore * weights.bitrate +
+      frameRateScore * weights.frameRate +
+      audioQualityScore * weights.audioQuality +
+      codecEfficiencyScore * weights.codecEfficiency
+    );
+  }
+
+  getCodecEfficiencyScore() {
+    const codec = this.codecs.toLowerCase();
+    if (codec.includes('av01') || codec.includes('av1')) return 1.0;
+    if (codec.includes('hev1') || codec.includes('hvc1') || codec.includes('hevc')) return 0.9;
+    if (codec.includes('vp9')) return 0.85;
+    if (codec.includes('avc1') || codec.includes('h264')) return 0.7;
+    if (codec.includes('vp8')) return 0.6;
+    return 0.5;
+  }
+
+  matchesPreferences(preferences = {}) {
+    if (preferences.maxResolution) {
+      const [maxW, maxH] = preferences.maxResolution.split('x').map(Number);
+      if (this.width > maxW || this.height > maxH) return false;
+    }
+    if (preferences.minResolution) {
+      const [minW, minH] = preferences.minResolution.split('x').map(Number);
+      if (this.width < minW || this.height < minH) return false;
+    }
+    if (preferences.maxBitrate && this.bandwidth > preferences.maxBitrate) return false;
+    if (preferences.minBitrate && this.bandwidth < preferences.minBitrate) return false;
+    if (preferences.preferredCodecs && preferences.preferredCodecs.length > 0) {
+      const hasPreferredCodec = preferences.preferredCodecs.some(c => 
+        this.codecs.toLowerCase().includes(c.toLowerCase())
+      );
+      if (!hasPreferredCodec) return false;
+    }
+    if (preferences.excludedCodecs && preferences.excludedCodecs.length > 0) {
+      const hasExcludedCodec = preferences.excludedCodecs.some(c => 
+        this.codecs.toLowerCase().includes(c.toLowerCase())
+      );
+      if (hasExcludedCodec) return false;
+    }
+    if (preferences.audioOnly && !this.isAudioOnly) return false;
+    if (preferences.videoOnly && !this.isVideoOnly) return false;
+    if (preferences.language && this.language !== preferences.language) return false;
+    return true;
+  }
+
+  toJSON() {
+    return {
+      url: this.url,
+      bandwidth: this.bandwidth,
+      width: this.width,
+      height: this.height,
+      codecs: this.codecs,
+      frameRate: this.frameRate,
+      audioChannels: this.audioChannels,
+      audioSampleRate: this.audioSampleRate,
+      language: this.language,
+      isAudioOnly: this.isAudioOnly,
+      isVideoOnly: this.isVideoOnly,
+      mimeType: this.mimeType,
+      segmentDuration: this.segmentDuration,
+      averageBitrate: this.averageBitrate,
+      peakBitrate: this.peakBitrate,
+      resolution: this.resolution,
+      qualityLabel: this.qualityLabel
+    };
+  }
+}
+
 class StreamScraperService {
   constructor(options = {}) {
     this.config = options.config || new ConfigService();
@@ -132,353 +257,175 @@ class StreamScraperService {
     this.userAgents = this.config.get('scraper.userAgents') || [
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
       'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-      'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) Gecko/20100101 Firefox/121.0',
-      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.1 Safari/605.1.15'
+      'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
     ];
 
+    this.qualityConfig = this.config.get('stream.quality') || {
+      preferredCodecs: ['av01', 'hev1', 'hvc1', 'vp9', 'avc1'],
+      excludedCodecs: [],
+      maxResolution: '3840x2160',
+      minResolution: '640x360',
+      maxBitrate: 25000000,
+      minBitrate: 500000,
+      qualityWeights: {
+        resolution: 0.4,
+        bitrate: 0.3,
+        frameRate: 0.15,
+        audioQuality: 0.1,
+        codecEfficiency: 0.05
+      }
+    };
+
     this.axiosInstance = axios.create({
-      timeout: this.responseTimeout,
+      timeout: this.connectTimeout + this.responseTimeout,
       maxRedirects: 5,
-      validateStatus: (status) => status >= 200 && status < 400,
-      headers: {
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
-        'Accept-Language': 'en-US,en;q=0.5',
-        'Accept-Encoding': 'gzip, deflate, br',
-        'Connection': 'keep-alive',
-        'Upgrade-Insecure-Requests': '1',
-        'Sec-Fetch-Dest': 'document',
-        'Sec-Fetch-Mode': 'navigate',
-        'Sec-Fetch-Site': 'none',
-        'Sec-Fetch-User': '?1',
-        'Cache-Control': 'max-age=0'
-      }
+      validateStatus: (status) => status >= 200 && status < 400
     });
-
-    this.axiosInstance.interceptors.request.use((config) => {
-      config.headers['User-Agent'] = this.getRandomUserAgent();
-      return config;
-    });
-
-    this.axiosInstance.interceptors.response.use(
-      (response) => response,
-      (error) => {
-        if (error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT') {
-          throw new StreamScraperError('Request timeout', ERROR_CODES.TIMEOUT_ERROR, { originalError: error.message });
-        }
-        if (!error.response) {
-          throw new StreamScraperError('Network error', ERROR_CODES.NETWORK_ERROR, { originalError: error.message });
-        }
-        throw new StreamScraperError(`HTTP ${error.response.status}`, ERROR_CODES.HTTP_ERROR, { 
-          status: error.response.status,
-          statusText: error.response.statusText 
-        });
-      }
-    );
   }
 
   getRandomUserAgent() {
     return this.userAgents[Math.floor(Math.random() * this.userAgents.length)];
   }
 
-  async fetchStreamMetadata(url) {
+  async fetchManifest(url, options = {}) {
     const startTime = Date.now();
-    
-    try {
-      const result = await this.circuitBreaker.execute(async () => {
-        return await this.retryPolicy.execute(async () => {
-          const response = await this.axiosInstance.get(url, {
-            timeout: this.connectTimeout
-          });
-          return response;
-        });
-      });
+    const headers = {
+      'User-Agent': this.getRandomUserAgent(),
+      'Accept': '*/*',
+      'Accept-Language': 'en-US,en;q=0.9',
+      'Cache-Control': 'no-cache',
+      ...options.headers
+    };
 
-      const metadata = this.parseStreamPage(result.data, url);
+    const fetchOperation = async () => {
+      const response = await this.axiosInstance.get(url, {
+        headers,
+        timeout: this.connectTimeout + this.responseTimeout,
+        responseType: 'text',
+        maxContentLength: 50 * 1024 * 1024
+      });
+      return response.data;
+    };
+
+    try {
+      const manifestText = await this.circuitBreaker.execute(fetchOperation);
+      const duration = Date.now() - startTime;
       
-      this.telemetry.recordMetric('stream_scraper.duration', Date.now() - startTime, { url });
-      this.telemetry.incrementCounter('stream_scraper.success', { url });
+      this.telemetry.recordMetric('stream.manifest.fetch.duration', duration, {
+        url: this.sanitizeUrl(url),
+        size: manifestText.length
+      });
       
-      return metadata;
+      this.logger.info('Manifest fetched successfully', {
+        url: this.sanitizeUrl(url),
+        duration,
+        size: manifestText.length
+      });
+      
+      return manifestText;
     } catch (error) {
-      this.telemetry.recordMetric('stream_scraper.duration', Date.now() - startTime, { url });
-      this.telemetry.incrementCounter('stream_scraper.error', { url, error: error.code || 'UNKNOWN' });
+      const duration = Date.now() - startTime;
+      this.telemetry.recordMetric('stream.manifest.fetch.error', 1, {
+        url: this.sanitizeUrl(url),
+        error: error.code || error.message
+      });
       
       if (error.message === 'Circuit breaker is OPEN') {
         throw new StreamScraperError('Circuit breaker is open', ERROR_CODES.CIRCUIT_OPEN, { url });
       }
       
-      if (error.name === 'RetryPolicyError' || error.code === 'MAX_RETRIES_EXCEEDED') {
-        throw new StreamScraperError('Max retries exceeded', ERROR_CODES.MAX_RETRIES_EXCEEDED, { url, originalError: error.message });
+      if (error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT') {
+        throw new StreamScraperError('Manifest fetch timeout', ERROR_CODES.TIMEOUT_ERROR, { url, originalError: error.message });
       }
       
-      throw error;
+      if (error.response) {
+        throw new StreamScraperError(`HTTP ${error.response.status}`, ERROR_CODES.HTTP_ERROR, { 
+          url, 
+          status: error.response.status 
+        });
+      }
+      
+      throw new StreamScraperError('Network error fetching manifest', ERROR_CODES.NETWORK_ERROR, { url, originalError: error.message });
     }
   }
 
-  parseStreamPage(html, url) {
-    if (!html || typeof html !== 'string') {
-      throw new StreamScraperError('Invalid response: empty HTML', ERROR_CODES.INVALID_RESPONSE, { url });
-    }
-
-    const $ = cheerio.load(html);
-    
-    const metadata = {
-      url,
-      title: null,
-      description: null,
-      thumbnail: null,
-      streamUrl: null,
-      isLive: false,
-      viewerCount: null,
-      category: null,
-      tags: [],
-      scrapedAt: new Date().toISOString()
-    };
-
+  sanitizeUrl(url) {
     try {
-      metadata.title = this.extractTitle($);
-      metadata.description = this.extractDescription($);
-      metadata.thumbnail = this.extractThumbnail($);
-      metadata.streamUrl = this.extractStreamUrl($, url);
-      metadata.isLive = this.extractIsLive($);
-      metadata.viewerCount = this.extractViewerCount($);
-      metadata.category = this.extractCategory($);
-      metadata.tags = this.extractTags($);
-    } catch (parseError) {
-      this.logger.warn('Partial parsing failure', { url, error: parseError.message });
-      throw new StreamScraperError('Failed to parse stream page', ERROR_CODES.PARSING_ERROR, { 
-        url, 
-        originalError: parseError.message 
-      });
+      const u = new URL(url);
+      u.search = '';
+      u.hash = '';
+      return u.toString();
+    } catch {
+      return url;
     }
-
-    return metadata;
   }
 
-  extractTitle($) {
-    const selectors = [
-      'meta[property="og:title"]',
-      'meta[name="twitter:title"]',
-      'h1.title',
-      'h1.stream-title',
-      '.stream-title',
-      'title'
-    ];
-
-    for (const selector of selectors) {
-      const element = $(selector).first();
-      if (element.length) {
-        const content = element.attr('content') || element.text();
-        if (content && content.trim()) {
-          return content.trim();
-        }
-      }
-    }
-    return null;
-  }
-
-  extractDescription($) {
-    const selectors = [
-      'meta[property="og:description"]',
-      'meta[name="twitter:description"]',
-      'meta[name="description"]',
-      '.stream-description',
-      '.description'
-    ];
-
-    for (const selector of selectors) {
-      const element = $(selector).first();
-      if (element.length) {
-        const content = element.attr('content') || element.text();
-        if (content && content.trim()) {
-          return content.trim();
-        }
-      }
-    }
-    return null;
-  }
-
-  extractThumbnail($) {
-    const selectors = [
-      'meta[property="og:image"]',
-      'meta[name="twitter:image"]',
-      '.stream-thumbnail img',
-      '.thumbnail img',
-      'img.stream-preview'
-    ];
-
-    for (const selector of selectors) {
-      const element = $(selector).first();
-      if (element.length) {
-        const content = element.attr('content') || element.attr('src') || element.attr('data-src');
-        if (content && content.trim()) {
-          return content.trim();
-        }
-      }
-    }
-    return null;
-  }
-
-  extractStreamUrl($, baseUrl) {
-    const selectors = [
-      'meta[property="og:video"]',
-      'meta[property="og:video:url"]',
-      'meta[name="twitter:player:stream"]',
-      'source[type*="video"]',
-      'video source',
-      '.stream-url',
-      '[data-stream-url]'
-    ];
-
-    for (const selector of selectors) {
-      const element = $(selector).first();
-      if (element.length) {
-        const content = element.attr('content') || element.attr('src') || element.attr('data-stream-url');
-        if (content && content.trim()) {
-          return new URL(content.trim(), baseUrl).href;
-        }
-      }
-    }
-    return null;
-  }
-
-  extractIsLive($) {
-    const liveIndicators = [
-      'meta[property="og:video:is_live"]',
-      '[data-is-live="true"]',
-      '.live-indicator',
-      '.is-live',
-      '[aria-live="polite"]'
-    ];
-
-    for (const selector of liveIndicators) {
-      const element = $(selector).first();
-      if (element.length) {
-        const value = element.attr('content') || element.attr('data-is-live') || element.text();
-        if (value && (value === 'true' || value === '1' || value.toLowerCase().includes('live'))) {
-          return true;
-        }
-      }
-    }
-
-    const pageText = $('body').text().toLowerCase();
-    return pageText.includes('live now') || pageText.includes('currently live') || pageText.includes('streaming live');
-  }
-
-  extractViewerCount($) {
-    const selectors = [
-      '[data-viewer-count]',
-      '.viewer-count',
-      '.viewers',
-      '[aria-label*="viewer"]',
-      '[aria-label*="watching"]'
-    ];
-
-    for (const selector of selectors) {
-      const element = $(selector).first();
-      if (element.length) {
-        const text = element.attr('data-viewer-count') || element.attr('aria-label') || element.text();
-        const match = text.match(/[\d,]+/);
-        if (match) {
-          return parseInt(match[0].replace(/,/g, ''), 10);
-        }
-      }
-    }
-    return null;
-  }
-
-  extractCategory($) {
-    const selectors = [
-      'meta[property="og:video:tag"]',
-      'meta[name="twitter:label1"]',
-      '.stream-category',
-      '.category',
-      '[data-category]'
-    ];
-
-    for (const selector of selectors) {
-      const element = $(selector).first();
-      if (element.length) {
-        const content = element.attr('content') || element.attr('data-category') || element.text();
-        if (content && content.trim()) {
-          return content.trim();
-        }
-      }
-    }
-    return null;
-  }
-
-  extractTags($) {
-    const tags = [];
-    const selectors = [
-      'meta[property="og:video:tag"]',
-      'meta[name="keywords"]',
-      '.tags a',
-      '.tag',
-      '[data-tag]'
-    ];
-
-    for (const selector of selectors) {
-      const elements = $(selector);
-      elements.each((_, el) => {
-        const content = $(el).attr('content') || $(el).attr('data-tag') || $(el).text();
-        if (content && content.trim()) {
-          const splitTags = content.split(',').map(t => t.trim()).filter(t => t);
-          tags.push(...splitTags);
-        }
-      });
-    }
-
-    return [...new Set(tags)];
-  }
-
-  async scrapeStream(url) {
-    return this.fetchStreamMetadata(url);
-  }
-
-  getCircuitBreakerMetrics() {
-    return this.circuitBreaker.getMetrics();
-  }
-
-  getRetryMetrics() {
-    return this.retryPolicy.getMetrics();
-  }
-
-  getCombinedMetrics() {
-    return {
-      circuitBreaker: this.getCircuitBreakerMetrics(),
-      retryPolicy: this.getRetryMetrics(),
-      timestamp: new Date().toISOString()
-    };
-  }
-
-  resetCircuitBreaker() {
-    this.circuitBreaker.reset();
-    this.logger.info('Circuit breaker manually reset');
-  }
-
-  resetRetryPolicy() {
-    this.retryPolicy.reset();
-    this.logger.info('Retry policy manually reset');
-  }
-
-  async healthCheck() {
-    const cbState = this.circuitBreaker.getState();
-    const retryMetrics = this.retryPolicy.getMetrics();
+  parseHLSManifest(manifestText, baseUrl = '') {
+    const variants = [];
+    const lines = manifestText.split('\n').map(line => line.trim()).filter(line => line.length > 0);
     
-    return {
-      healthy: cbState !== 'OPEN',
-      circuitBreakerState: cbState,
-      retryPolicyHealthy: retryMetrics.failureRate < 0.5,
-      metrics: this.getCombinedMetrics()
-    };
-  }
-}
+    let currentVariant = null;
+    let masterPlaylist = false;
+    let mediaSequence = 0;
+    let targetDuration = 0;
 
-module.exports = {
-  StreamScraperService,
-  StreamScraperError,
-  ERROR_CODES,
-  CircuitBreaker
-};
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      
+      if (line.startsWith('#EXTM3U')) {
+        continue;
+      }
+      
+      if (line.startsWith('#EXT-X-STREAM-INF:')) {
+        masterPlaylist = true;
+        const attrs = this.parseHLSAttributes(line.substring('#EXT-X-STREAM-INF:'.length));
+        currentVariant = {
+          bandwidth: parseInt(attrs.BANDWIDTH, 10) || 0,
+          width: parseInt(attrs.RESOLUTION?.split('x')[0], 10) || 0,
+          height: parseInt(attrs.RESOLUTION?.split('x')[1], 10) || 0,
+          codecs: attrs.CODECS || '',
+          frameRate: parseFloat(attrs['FRAME-RATE']) || 0,
+          audioChannels: parseInt(attrs.AUDIO?.split('-')[1], 10) || 0,
+          averageBitrate: parseInt(attrs['AVERAGE-BANDWIDTH'], 10) || 0,
+          qualityLabel: attrs.NAME || ''
+        };
+        continue;
+      }
+      
+      if (line.startsWith('#EXT-X-MEDIA:')) {
+        const attrs = this.parseHLSAttributes(line.substring('#EXT-X-MEDIA:'.length));
+        if (attrs.TYPE === 'AUDIO') {
+          const audioVariant = new StreamVariant({
+            url: this.resolveUrl(attrs.URI, baseUrl),
+            bandwidth: parseInt(attrs.BANDWIDTH, 10) || 128000,
+            codecs: attrs.CODECS || '',
+            language: attrs.LANGUAGE || '',
+            isAudioOnly: true,
+            qualityLabel: attrs.NAME || 'audio'
+          });
+          variants.push(audioVariant);
+        }
+        continue;
+      }
+      
+      if (line.startsWith('#EXT-X-TARGETDURATION:')) {
+        targetDuration = parseInt(line.split(':')[1], 10) || 0;
+        continue;
+      }
+      
+      if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+        mediaSequence = parseInt(line.split(':')[1], 10) || 0;
+        continue;
+      }
+      
+      if (line.startsWith('#EXTINF:')) {
+        if (!masterPlaylist) {
+          const durationMatch = line.match(/#EXTINF:([\d.]+)/);
+          const segmentDuration = durationMatch ? parseFloat(durationMatch[1]) : 0;
+        }
+        continue;
+      }
+      
+      if (!line.startsWith('#') && currentVariant) {
+        currentVariant.url = this.resolveUrl(line, baseUrl);
+        currentVariant.segmentDuration = targetDuration;
