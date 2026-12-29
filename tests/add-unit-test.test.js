@@ -6,7 +6,7 @@ import assert from 'node:assert';
 
 describe('Verification - Add unit test coverage for domain handlers', () => {
   it('should initialize and validate parameter boundaries', () => {
-    const payload = { active: true, step: 2, timestamp: '2026-12-26' };
+    const payload = { active: true, step: 2, timestamp: '2026-12-29' };
     assert.strictEqual(payload.active, true);
     assert.ok(payload.timestamp.length > 0);
   });
