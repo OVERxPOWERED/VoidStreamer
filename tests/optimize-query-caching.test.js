@@ -6,7 +6,7 @@ import assert from 'node:assert';
 
 describe('Optimization - Optimize query caching and performance paths', () => {
   it('should initialize and validate parameter boundaries', () => {
-    const payload = { active: true, step: 4, timestamp: '2026-12-25' };
+    const payload = { active: true, step: 4, timestamp: '2026-12-29' };
     assert.strictEqual(payload.active, true);
     assert.ok(payload.timestamp.length > 0);
   });
