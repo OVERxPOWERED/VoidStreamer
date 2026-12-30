@@ -91,7 +91,7 @@ export interface SlackDispatchActionConfig {
 }
 
 export interface SlackAttachment {
-  color?: string | 'good' | 'warning' | 'danger' | '#hex';
+  color?: string | 'good' | 'warning' | 'danger' | `#${string}`;
   fallback?: string;
   callback_id?: string;
   id?: number;
@@ -119,34 +119,11 @@ export interface SlackAttachmentField {
 }
 
 export interface SlackDeliveryResult {
-  success: boolean;
-  messageId?: string;
-  error?: SlackDeliveryError;
-  timestamp: Date;
-  responseMetadata?: SlackResponseMetadata;
-}
-
-export interface SlackDeliveryError {
-  code: string;
-  message: string;
-  details?: Record<string, unknown>;
+  ok: boolean;
+  message?: string;
+  error?: string;
+  channel?: string;
+  ts?: string;
+  statusCode: number;
   retryable: boolean;
-  statusCode?: number;
-  responseBody?: string;
 }
-
-export interface SlackResponseMetadata {
-  httpStatusCode: number;
-  responseTimeMs: number;
-  rateLimitRemaining?: number;
-  rateLimitReset?: number;
-  requestId?: string;
-}
-
-export type SlackNotificationChannel = {
-  readonly channelType: 'slack';
-  readonly config: SlackChannelConfig;
-  send(payload: SlackMessagePayload): Promise<SlackDeliveryResult>;
-  validateConfig(): Promise<{ valid: boolean; errors: string[] }>;
-  testConnection(): Promise<SlackDeliveryResult>;
-};
